@@ -107,6 +107,7 @@ def _get_compiled_gemm2_a16w4(
     w_dtype="mxfp4",
     a_dtype="bf16",
     persist=False,
+    inter_valid=None,
 ):
     return compile_gemm2_a16w4_port(
         BM=BM,
@@ -121,6 +122,7 @@ def _get_compiled_gemm2_a16w4(
         w_dtype=w_dtype,
         a_dtype=a_dtype,
         persist=persist,
+        D_INTER_VALID=inter_valid,  # [kskip]
     )
 
 
@@ -666,6 +668,7 @@ def flydsl_a16w4_gemm2(
     csv_path=None,
     persist=None,
     stream=None,
+    inter_valid=None,
 ):
     """a16w4/a16wi4/a16w16 fused stage2 (down-proj). Consumes the bf16 [sorted_size,
     D_INTER] intermediate; scatters routing-weighted bf16 into ``flat_out``.
@@ -743,7 +746,29 @@ def flydsl_a16w4_gemm2(
     if TILE_N is None:
         # Adaptive default: largest N tile dividing model_dim (int4 prefers 128).
         TILE_N = _default_tile_n(D_HIDDEN, w_dtype=w_dtype)
-    if D_INTER % TILE_K != 0:
+    # [kskip] inter_valid: real rows of a zero-padded D_INTER. The kernel then stops its K loop there, so a
+    # K tile that does not divide D_INTER is fine (AITER_A16WMIX_SKIP_PAD_K_TILE_K=128|256 picks it; 0 keeps
+    # the default choice).
+    _kv, _kv_tk = None, 0
+    if (
+        inter_valid is not None
+        and 0 < int(inter_valid) < D_INTER
+        and int(inter_valid) % 32 == 0
+        and a_dtype == "fp8"
+        and w_dtype == "mxfp4"
+    ):
+        _kv = int(inter_valid)
+        # AITER_A16WMIX_SKIP_PAD_K_TILE_K=128|256 forces the K tile; 0 (default) takes 256 below
+        # AITER_A16WMIX_SKIP_PAD_K_T256_BELOW tokens (default 2048: one K round fewer pays at decode and small M,
+        # the larger A tile costs occupancy at prefill M) and the usual choice above
+        _kv_tk = int(os.environ.get("AITER_A16WMIX_SKIP_PAD_K_TILE_K", "0"))
+        if _kv_tk == 0 and _m < int(os.environ.get("AITER_A16WMIX_SKIP_PAD_K_T256_BELOW", "2048")):
+            _kv_tk = 256
+        if _kv_tk in (128, 256) and _kv >= _kv_tk:
+            TILE_K = _kv_tk
+        else:
+            _kv_tk = 0
+    if D_INTER % TILE_K != 0 and not (_kv is not None and TILE_K == _kv_tk):
         # gemm2 contracts over D_INTER, which at Kimi-K3 TP=8 is 384 -- not a multiple
         # of the 256 default. Step down rather than refuse: the caller's tile_k is a
         # preference, and a K tile that does not divide K is simply unusable.
@@ -786,11 +811,15 @@ def flydsl_a16w4_gemm2(
     # the same grid is worth 2.0-3.4x. What pays is CTA reuse, not launch count.
     # It reorders the atomic scatter, which is already order-dependent run to run.
     _persist = True if persist is None else bool(persist)
+    if TILE_K % 128 != 0:
+        _kv = None  # [kskip] the K tail addresses whole 128-wide W2 blocks
     launch = _get_compiled_gemm2_a16w4(
         BM, NE, D_HIDDEN, D_INTER, TILE_N, TILE_K, _b_cache_mod, xcd_swizzle, waves_per_eu,
-        w_dtype, a_dtype, _persist,
+        w_dtype, a_dtype, _persist, _kv,
     )
-    grid = gemm2_a16w4_grid(BM, N_OUT=D_HIDDEN, TILE_N=TILE_N, max_m_blocks=max_m_blocks, persist=_persist)
+    grid = gemm2_a16w4_grid(
+        BM, N_OUT=D_HIDDEN, TILE_N=TILE_N, max_m_blocks=max_m_blocks, persist=_persist, tokens=_m  # [ldsreuse]
+    )
     _run_compiled(
         launch,
         inter_sorted_bf16.data_ptr(),
@@ -1004,3 +1033,23 @@ def resolve_a16w4_gemm2_config(*, model_dim, inter_dim, experts, topk, tokens, c
         "b_nt": int(cfg["b_nt"]),
         "_note": "",
     }
+
+
+# [hostslim] SGLANG_GFX942_HOSTSLIM: the tile-config resolvers are pure functions of their keyword arguments, the env and
+# the tuned CSV (fixed per process); memoize them, handing every caller its own copy of the dict
+if os.environ.get("SGLANG_GFX942_HOSTSLIM", "0").lower() in ("1", "true"):
+
+    def _hs_memo(fn):
+        cached = functools.lru_cache(maxsize=8192)(fn)
+
+        def call(**kw):
+            r = cached(**kw)
+            return None if r is None else dict(r)
+
+        call.__wrapped__ = fn
+        call.__doc__ = fn.__doc__
+        return call
+
+    _resolve_ours_tuned = _hs_memo(_resolve_ours_tuned)
+    resolve_a16wmix_gemm1_config = _hs_memo(resolve_a16wmix_gemm1_config)
+    resolve_a16wmix_gemm2_config = _hs_memo(resolve_a16wmix_gemm2_config)

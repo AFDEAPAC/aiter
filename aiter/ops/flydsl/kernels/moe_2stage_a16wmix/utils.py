@@ -458,6 +458,43 @@ def _fp4_nibble_to_fp8x8_vec(raw_i32, tab_lo, tab_hi):
     return fx.Vector.from_elements([_raw(d0), _raw(d1)], fx.Int32).bitcast(fp8_elem_type())
 
 
+FP8_KPERM = os.environ.get("AITER_A16WMIX_FP8_KPERM", "0") == "1"
+_FP8_KPERM_SEL_EVEN = 0x06040200
+_FP8_KPERM_SEL_ODD = 0x07050301
+
+
+def _fp8_kperm_dwords(lo_i32, hi_i32):
+    """8 A bytes [K0..K3], [K4..K7] -> [K0,K2,K4,K6], [K1,K3,K5,K7]."""
+    e = _perm(fx.Int32(hi_i32), fx.Int32(lo_i32), fx.Int32(_FP8_KPERM_SEL_EVEN))
+    o = _perm(fx.Int32(hi_i32), fx.Int32(lo_i32), fx.Int32(_FP8_KPERM_SEL_ODD))
+    return e, o
+
+
+def fp8_kperm_regs(r, n_dwords):
+    """Restage a VGPR chunk of fp8 A in the K order _fp4_nibble_to_fp8x8_vec_kperm emits.
+    Staged chunks start on an 8-byte K group and the A swizzle flips only bits >= 4."""
+    v = fx.Vector(fx.memref_load_vec(r))
+    out = []
+    for j in range_constexpr(0, n_dwords, 2):
+        e, o = _fp8_kperm_dwords(fx.Int32(v[j]), fx.Int32(v[j + 1]))
+        out += [_raw(e), _raw(o)]
+    rp = fx.make_rmem_tensor(fx.make_layout(n_dwords, 1), fx.Int32)
+    rp.store(fx.Vector.from_elements(out, fx.Int32))
+    return rp
+
+
+def _fp4_nibble_to_fp8x8_vec_kperm(raw_i32, tab_lo, tab_hi):
+    """_fp4_nibble_to_fp8x8_vec without the final interleave: [K0,K2,K4,K6, K1,K3,K5,K7]."""
+    raw = fx.Int32(raw_i32)
+    sel_even = raw & fx.Int32(0x07070707)
+    sel_odd = raw.shrui(fx.Int32(4)) & fx.Int32(0x07070707)
+    mag_even = _perm(tab_hi, tab_lo, sel_even)
+    mag_odd = _perm(tab_hi, tab_lo, sel_odd)
+    mag_even = mag_even | ((raw & fx.Int32(0x08080808)) << fx.Int32(4))
+    mag_odd = mag_odd | (raw & fx.Int32(0x80808080))
+    return fx.Vector.from_elements([_raw(mag_even), _raw(mag_odd)], fx.Int32).bitcast(fp8_elem_type())
+
+
 def fp8_elem_type():
     """gfx942 MFMA reads e4m3**fnuz**; gfx950 and gfx12 use OCP e4m3fn."""
     arch = str(get_rocm_arch() or "")

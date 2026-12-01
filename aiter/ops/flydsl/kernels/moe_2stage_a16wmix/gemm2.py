@@ -22,6 +22,9 @@ from .utils import (
     _fp4_nibble_to_bf16x8_raw,
     _fp4_nibble_to_bf16x8_sw,
     _fp4_nibble_to_fp8x8_vec,
+    _fp4_nibble_to_fp8x8_vec_kperm,
+    fp8_kperm_regs,
+    FP8_KPERM,
     _fp8_table_select,
     _gep1,
     _gep3,
@@ -69,6 +72,39 @@ def _CTA_CAP_ENV() -> int:
     except ValueError:
         return 8
     return n if n >= 1 else 8
+
+
+def _lds_reuse_bytes(BM, TILE_K, K, inter_valid, a_bytes, acc_bytes, elem_bytes):
+    """[ldsreuse] gemm2 LDS bytes under AITER_A16WMIX_REUSE_LDS=1, 0 when off: max(A tile + the [kskip] K-tail A rows
+    that sit right past it, epilog accumulators). Read at compile time; not part of any FlyDSL-hashed source."""
+    import os as _os
+
+    if _os.environ.get("AITER_A16WMIX_REUSE_LDS", "0") != "1":
+        return 0
+    kv = int(inter_valid) if inter_valid is not None and 0 < int(inter_valid) < K else K
+    tail_chunks = 0 if kv == K else (kv - (kv // TILE_K) * TILE_K) // 32
+    return max(a_bytes + BM * tail_chunks * 32 * elem_bytes, acc_bytes)
+
+
+@functools.cache
+def _num_cu():
+    try:
+        import torch
+
+        return torch.cuda.get_device_properties(0).multi_processor_count
+    except Exception:
+        return 0
+
+
+def _cta_cap_big(tokens):
+    """[ldsreuse] persistent-grid size for batches of >= AITER_GEMM2_CTA_BIG_MIN_TOKENS tokens (default 1024): CUs x
+    AITER_GEMM2_CTA_PER_CU_BIG; 0 (the base cap) when unset or for smaller batches."""
+    import os as _os
+
+    n = int(_os.environ.get("AITER_GEMM2_CTA_PER_CU_BIG", "0") or 0)
+    if n <= 0 or tokens is None or int(tokens) < int(_os.environ.get("AITER_GEMM2_CTA_BIG_MIN_TOKENS", "1024")):
+        return 0
+    return _num_cu() * n
 
 
 # Caps the persistent gemm2 grid. Sized from the device rather than hardcoded: the
@@ -193,6 +229,7 @@ def _gemm2_body_a16w4(
     w_dtype="mxfp4",
     a_dtype="bf16",
     use_k16=False,
+    INTER_VALID=None,
 ):
     """a16w4/a16wi4/a16w16 stage2 body. K=inter_dim (contraction), N=model_dim (N_OUT).
 
@@ -388,6 +425,8 @@ def _gemm2_body_a16w4(
                 # gfx942: buffer_load gmem->regs, then ds_write regs->LDS.
                 r = fx.make_rmem_tensor(fx.make_layout(chunk_i32, 1), fx.Int32)
                 fx.copy(x_dma_atom, fx.slice(x_dma_tiles4, (None, g_tile)), r)
+                if const_expr(_is_a_fp8 and FP8_KPERM):
+                    r = fp8_kperm_regs(r, chunk_i32)
                 fx.copy(x_lds_store_atom, r, fx.slice(s_x_dma_tiles, (None, l_tile)))
             else:
                 fx.copy(
@@ -529,7 +568,9 @@ def _gemm2_body_a16w4(
 
     def upconvert_b_fp8(raw, ku, tab):
         """FP4 -> 8 fp8 bytes with 2^r already folded in by the chosen table."""
-        return _fp4_nibble_to_fp8x8_vec(fx.Int32(_raw(raw[ku // 4][ku % 4])), *tab)
+        return (_fp4_nibble_to_fp8x8_vec_kperm if FP8_KPERM else _fp4_nibble_to_fp8x8_vec)(
+            fx.Int32(_raw(raw[ku // 4][ku % 4])), *tab
+        )
 
     def fp8_tables_for(scale_bytes, sref_byte):
         """Magnitude-table pool per k0-block from the per-output-column reference.
@@ -637,9 +678,99 @@ def _gemm2_body_a16w4(
             return _int4_nibble_to_bf16x8_raw(i32_val, use_k16=use_k16)
         return _fp4_nibble_to_bf16x8_raw(i32_val)
 
-    for kt in range_constexpr(K_TILES_TOTAL):
+    # [kskip] INTER_VALID < INTER: K rows past it are the loader's zero padding. The full K tiles run as below;
+    # the real rows of the last, partial tile run one K32 step per 32-wide chunk c: lane group L takes dword L
+    # of W2's klane c (8 consecutive K), the matching 8 A bytes straight from global memory into registers and
+    # the e8m0 group of chunk c. The tail needs no LDS, so its loads go out before the main loop and its MFMAs
+    # follow it, without a K round of its own.
+    _kv = INTER if INTER_VALID is None else INTER_VALID
+    _k_tiles_main = K_TILES_TOTAL if _kv == INTER else _kv // TILE_K
+    _tail_chunks = 0 if _kv == INTER else (_kv - _k_tiles_main * TILE_K) // 32
+    _tail_k = _k_tiles_main * TILE_K
+    if const_expr(_tail_chunks > 0):
+        # A tail [BM, 32 * chunks] goes once per CTA into the LDS bytes past the A tile (unused until the epilogue
+        # stages its accumulators there); W2 is read one dword per lane (lane group L = dword L of the klane row).
+        # Built only for the tail, so the full-K kernel keeps exactly its original IR.
+        _ta_row = _tail_chunks * 32 * elem_bytes
+        _ta_pieces = max(1, BM * _ta_row // 8)
+        _ta_off = BM * KH_TILE_BYTES
+        x_tiles8 = fx.logical_divide(x_buf, fx.make_layout(2, 1))
+        x_copy64 = fx.make_copy_atom(fx.rocdl.BufferCopy64b(b_cache_mod), fx.Int32)
+        lds_store64 = fx.make_copy_atom(fx.UniversalCopy64b(), fx.Int32)
+        s_ta_tiles8 = fx.logical_divide(
+            fx.make_view(fx.recast_iter(fx.Int32, lds_raw_ptr), fx.make_layout((_ta_off + BM * _ta_row) // 4, 1)),
+            fx.make_layout(2, 1),
+        )
+        wq_tiles1 = _global_i32_buffer_tiles(arg_bq, min(NE * N_OUT * K_HALF, 0xFFFFFFFF), 1)
+
+    def dma_a_tail_to_lds():
+        for i in range_constexpr((_ta_pieces + 255) // 256):
+            piece = (tx_i32 + fx.Int32(i * 256)) % fx.Int32(_ta_pieces)  # duplicate pieces write the same bytes
+            row = piece // fx.Int32(_ta_row // 8)
+            colb = (piece % fx.Int32(_ta_row // 8)) * fx.Int32(8)
+            g = (m_row + row) * fx.Int32(K * elem_bytes) + fx.Int32(_tail_k * elem_bytes) + colb
+            r = fx.make_rmem_tensor(fx.make_layout(2, 1), fx.Int32)
+            fx.copy(x_copy64, fx.slice(x_tiles8, (None, g // fx.Int32(8))), r)
+            if const_expr(FP8_KPERM):
+                r = fp8_kperm_regs(r, 2)
+            fx.copy(
+                lds_store64, r,
+                fx.slice(s_ta_tiles8, (None, (fx.Int32(_ta_off) + row * fx.Int32(_ta_row) + colb) // fx.Int32(8))),
+            )
+
+    def lds_load_a_tail(mi, c):
+        row = row_a_lds + fx.Int32(mi * 16)
+        byte = fx.Int32(_ta_off + c * 32 * elem_bytes) + row * fx.Int32(_ta_row) + lane_div_16 * fx.Int32(8 * elem_bytes)
+        r = fx.make_rmem_tensor(fx.make_layout(2, 1), fx.Int32)
+        fx.copy_atom_call(a_copy_atom, fx.slice(s_ta_tiles8, (None, byte // fx.Int32(8))), r)
+        return fx.Vector(fx.memref_load_vec(r)).bitcast(_a_elem)
+
+    def load_b_tail(base_k, c, n_blk, n_intra):
+        k0 = (base_k + fx.Int32((c // 4) * 128)) // fx.Int32(128)
+        idx_pack = fx.Int32(
+            crd2idx(
+                [fx.Int64(n_blk), fx.Int64(k0), fx.Int64(c % 4), fx.Int64(n_intra), fx.Int64(0)],
+                layout_b,
+            )
+        )
+        return _buffer_i32_scalar_read(wq_tiles1, idx_pack // fx.Int32(4) + lane_div_16, sw_read_atom)
+
+    def load_b_scale_byte_tail(base_k, c, mni, n_pack):
+        g = base_k // fx.Int32(32) + fx.Int32(c)
+        k_pack_sub = (g // fx.Int32(4)) % fx.Int32(2)
+        idx = (
+            mni * fx.Int32(sc_stride_n0)
+            + (g // fx.Int32(8)) * fx.Int32(sc_stride_k0)
+            + (g % fx.Int32(4)) * fx.Int32(sc_stride_klane)
+            + lane_mod_16
+        )
+        packed = _buffer_i32_scalar_read(sw_tiles, idx, sw_read_atom)
+        byte_even = k_pack_sub * fx.Int32(2)
+        be = _e8m0_byte_raw(packed, byte_even)
+        bo = _e8m0_byte_raw(packed, byte_even + fx.Int32(1))
+        return (n_pack == fx.Int32(0)).select(be, bo)
+
+    if const_expr(_tail_chunks > 0):
+        t_base = fx.Int32(_tail_k)
+        t_raw = [
+            [load_b_tail(t_base, c, n_blk_list[ni], n_intra_list[ni]) for c in range_constexpr(_tail_chunks)]
+            for ni in range_constexpr(num_acc_n)
+        ]
+        t_tab = [
+            [
+                _fp8_table_select(
+                    sref_col[ni] - load_b_scale_byte_tail(t_base, c, scale_mni_list[ni], scale_np_list[ni])
+                )
+                for c in range_constexpr(_tail_chunks)
+            ]
+            for ni in range_constexpr(num_acc_n)
+        ]
+
+    for kt in range_constexpr(_k_tiles_main):
         base_k = fx.Int32(kt * TILE_K)
         dma_a_tile_to_lds(base_k)
+        if const_expr(_tail_chunks > 0 and kt == 0):
+            dma_a_tail_to_lds()  # [kskip] covered by this round's barrier
         if const_expr(_is_bf16):
             b_raw = [load_b_raw_bf16(base_k, n_blk_list[ni], n_intra_list[ni]) for ni in range_constexpr(num_acc_n)]
             b_sc = None
@@ -682,6 +813,17 @@ def _gemm2_body_a16w4(
                     a8 = lds_load_a(mi, ku)
                     _mma(accm[mi][ni], a8, bb)
         gpu.barrier()
+
+    if const_expr(_tail_chunks > 0):
+        # [kskip] the real rows of the last, partial K tile
+        if const_expr(_k_tiles_main == 0):
+            dma_a_tail_to_lds()
+            gpu.barrier()
+        for ni in range_constexpr(num_acc_n):
+            for c in range_constexpr(_tail_chunks):
+                bb = upconvert_b_fp8([[t_raw[ni][c]]], 0, t_tab[ni][c])
+                for mi in range_constexpr(m_repeat):
+                    _mma(accm[mi][ni], lds_load_a_tail(mi, c), bb)
 
     # ---- fp8 rescale: undo the two factors the MFMA could not carry ------------
     # 2^s_ref(n) is per output column and A's scale is per sorted row, so both are
@@ -731,7 +873,7 @@ def _gemm2_body_a16w4(
     )
 
 
-def gemm2_a16w4_grid(BM, *, N_OUT, TILE_N, max_m_blocks, persist=False):
+def gemm2_a16w4_grid(BM, *, N_OUT, TILE_N, max_m_blocks, persist=False, tokens=None):
     """Flattened launch grid for a16w4 gemm2.
 
     Non-persistent: one CTA per (m-block x n-block) tile over padded ``max_m_blocks``.
@@ -741,7 +883,9 @@ def gemm2_a16w4_grid(BM, *, N_OUT, TILE_N, max_m_blocks, persist=False):
     total_work = int(max_m_blocks) * (N_OUT // TILE_N)
     cap = _persistent_cta_cap()
     if persist and total_work > cap * 4:
-        return min(total_work, cap)
+        # [ldsreuse] AITER_GEMM2_CTA_PER_CU_BIG: a larger grid for large batches only; the persistent decision above
+        # keeps the base cap (a larger one makes small batches, e.g. bs1 decode, launch non-persistent)
+        return min(total_work, _cta_cap_big(tokens) or cap)
     return total_work
 
 
@@ -759,6 +903,7 @@ def compile_gemm2_a16w4_port(
     w_dtype="mxfp4",
     a_dtype="bf16",
     persist=False,
+    D_INTER_VALID=None,
 ):
     """a16w4/a16wi4/a16w16 (bf16 or fp8 intermediate A x mxfp4/int4/bf16 W2) stage2.
 
@@ -783,7 +928,10 @@ def compile_gemm2_a16w4_port(
     # Arch-gate K=16 (gfx942) vs K=32 (gfx950); see a16wmix_use_k16.
     _use_k16 = a16wmix_use_k16()
     _K = D_INTER
-    assert _K % TILE_K == 0, f"D_INTER (K) must be a multiple of {TILE_K}, got {_K}"
+    # [kskip] with D_INTER_VALID the K loop stops at the real rows, so TILE_K need not divide the padded K
+    assert _K % TILE_K == 0 or (
+        D_INTER_VALID is not None and 0 < int(D_INTER_VALID) < _K and TILE_K % 128 == 0
+    ), f"D_INTER (K) must be a multiple of {TILE_K}, got {_K}"
     assert N_OUT % TILE_N == 0, f"model_dim (N_OUT) must be a multiple of {TILE_N}, got {N_OUT}"
     assert BM % 16 == 0, f"BM must be a multiple of 16, got {BM}"
     _num_n_blocks = N_OUT // TILE_N
@@ -795,6 +943,15 @@ def compile_gemm2_a16w4_port(
     _a_bytes = BM * KH_TILE_BYTES
     _acc_bytes = lds_acc_bytes_for(BM, TILE_N)
     _lds_bytes = _a_bytes + _acc_bytes
+    # [ldsreuse] AITER_A16WMIX_REUSE_LDS=1: the epilog stages its accumulators from offset 0 only after the barrier
+    # behind the last LDS read of the A tile and of the [kskip] tail rows, so max(A + tail, accumulators) is enough
+    _lds_reuse = (
+        _lds_reuse_bytes(BM, TILE_K, _K, D_INTER_VALID, _a_bytes, _acc_bytes, _a_elem_bytes)
+        if _use_k16 and w_dtype == "mxfp4"
+        else 0
+    )
+    if _lds_reuse:
+        _lds_bytes = _lds_reuse
     # Refuse rather than emit a kernel that cannot launch. Without this the overflow
     # surfaces at launch as hipErrorIllegalState ("the operation cannot be performed in
     # the present state"), which says nothing about the cause. BM=64 with TILE_N=256
@@ -808,7 +965,7 @@ def compile_gemm2_a16w4_port(
         )
 
     _wd_tag = "" if w_dtype == "mxfp4" else f"_{w_dtype}"
-    _ad_tag = "" if a_dtype == "bf16" else f"_a{a_dtype}"
+    _ad_tag = ("" if a_dtype == "bf16" else f"_a{a_dtype}") + ("_kp" if a_dtype == "fp8" and FP8_KPERM else "")
     _name = f"gemm2_a16w4{_wd_tag}{_ad_tag}_port_ne{NE}_h{N_OUT}_i{_K}_bm{BM}_tn{TILE_N}"
     if b_cache_mod != 2:
         _name += f"_bcm{b_cache_mod}"
@@ -819,10 +976,24 @@ def compile_gemm2_a16w4_port(
         _name += f"_w{waves_per_eu}"
     if persist:
         _name += "_persist"
+    # [kskip] contract only the real inter rows (see _gemm2_body_a16w4)
+    _KV = None
+    if D_INTER_VALID is not None and 0 < int(D_INTER_VALID) < _K:
+        _KV = int(D_INTER_VALID)
+        assert a_dtype == "fp8" and w_dtype == "mxfp4", "the K tail runs on fp8 A x mxfp4 W only"
+        assert TILE_K % 128 == 0 and _KV % 32 == 0, f"K tail needs TILE_K % 128 == 0 and 32 | {_KV}"
+        _name += f"_kv{_KV}_tk{TILE_K}"
+    if _lds_reuse:
+        _name += "_ldsreuse"  # [ldsreuse]
 
     @fx.struct
     class SharedStorage:
         raw: fx.Array[fx.Uint8, _lds_bytes, 16]
+
+    if _lds_reuse:
+        # [ldsreuse] FlyDSL keys its disk cache on sources, closure scalars and closure types by qualname, not on
+        # this allocation size: the reuse layout needs a key of its own
+        SharedStorage.__qualname__ += f"_ldsreuse{_lds_bytes}"
 
     @flyc.kernel(name=_name, known_block_size=[256, 1, 1])
     def gemm2_kernel(
@@ -900,6 +1071,7 @@ def compile_gemm2_a16w4_port(
                 w_dtype=w_dtype,
                 a_dtype=a_dtype,
                 use_k16=_use_k16,
+                INTER_VALID=_KV,
             )
 
         if const_expr(persist):

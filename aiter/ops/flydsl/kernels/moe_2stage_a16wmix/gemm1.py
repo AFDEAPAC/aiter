@@ -23,6 +23,9 @@ from .utils import (
     _fp4_nibble_to_bf16x8_raw,
     _fp4_nibble_to_bf16x8_sw,
     _fp4_nibble_to_fp8x8_vec,
+    _fp4_nibble_to_fp8x8_vec_kperm,
+    fp8_kperm_regs,
+    FP8_KPERM,
     _fp8_table_select,
     _gep3,
     _global_f32_at,
@@ -367,6 +370,8 @@ def _gemm1_body_a16w4(
                 # gfx942: buffer_load gmem->regs, then ds_write regs->LDS.
                 r = fx.make_rmem_tensor(fx.make_layout(chunk_i32, 1), fx.Int32)
                 fx.copy(x_dma_atom, fx.slice(x_dma_tiles4, (None, g_tile)), r)
+                if const_expr(_is_a_fp8 and FP8_KPERM):
+                    r = fp8_kperm_regs(r, chunk_i32)
                 fx.copy(x_lds_store_atom, r, fx.slice(s_x_dma_tiles, (None, l_tile)))
             else:
                 fx.copy(
@@ -540,7 +545,9 @@ def _gemm1_body_a16w4(
         ``tab`` is the (lo, hi) v_perm pool for this lane's k0-block, hoisted by the
         caller: the residual only changes when the k0-block does, i.e. every 4 ku.
         """
-        return _fp4_nibble_to_fp8x8_vec(fx.Int32(_raw(raw[ku // 4][ku % 4])), *tab)
+        return (_fp4_nibble_to_fp8x8_vec_kperm if FP8_KPERM else _fp4_nibble_to_fp8x8_vec)(
+            fx.Int32(_raw(raw[ku // 4][ku % 4])), *tab
+        )
 
     def fp8_tables_for(scale_bytes, sref_byte):
         """Magnitude-table pool per k0-block from the per-column reference exponent.
@@ -997,7 +1004,7 @@ def compile_gemm1_a16w4_port(
     _xcd_tag = f"_xcd{xcd_swizzle}" if xcd_swizzle > 0 else ""
     _wpe_tag = f"_w{waves_per_eu}" if waves_per_eu else ""
     _wd_tag = "" if w_dtype == "mxfp4" else f"_{w_dtype}"
-    _ad_tag = "" if a_dtype == "bf16" else f"_a{a_dtype}"
+    _ad_tag = ("" if a_dtype == "bf16" else f"_a{a_dtype}") + ("_kp" if a_dtype == "fp8" and FP8_KPERM else "")
     _wl_tag = "" if w_layout == "standard" else f"_{w_layout}"
     _kw_tag = f"_kw{k_wave}" if k_wave > 1 else ""
     _nr_tag = f"_nr{NUM_N_BLOCKS}" if NUM_N_BLOCKS != _INTER // TILE_N else ""

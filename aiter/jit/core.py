@@ -665,6 +665,9 @@ class AITER_CONFIG:
     @functools.lru_cache(maxsize=64)  # noqa: B019
     def get_config_file(self, env_name, default_file, tuned_file_name):
         config_env_file = (os.getenv(env_name) or "").strip()
+        # [s16gemm] the dsv41 launchers clear AITER_CONFIG_*: SGLANG_GFX942_GEMM_BPRESHUFFLE_CSV names the table instead
+        if not config_env_file and env_name == "AITER_CONFIG_GEMM_A8W8_BPRESHUFFLE":
+            config_env_file = (os.getenv("SGLANG_GFX942_GEMM_BPRESHUFFLE_CSV") or "").strip()
         # default_file = f"{AITER_ROOT_DIR}/aiter/configs/{tuned_file_name}.csv"
         from pathlib import Path
 

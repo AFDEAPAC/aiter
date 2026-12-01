@@ -10,6 +10,11 @@ from packaging.version import Version
 
 aiter_lib = None
 
+# [hostslim] SGLANG_GFX942_HOSTSLIM: outside torch.compile, wrapper_custom calls the wrapped function directly
+import os as _hs_os
+
+_HOSTSLIM_DIRECT = _hs_os.environ.get("SGLANG_GFX942_HOSTSLIM", "0").lower() in ("1", "true")
+
 
 def is_torch_equal_or_newer(target: str) -> bool:
     """Check if the installed torch version is >= the target version.
@@ -290,6 +295,9 @@ def torch_compile_guard(
         loadName = calling_func.__name__
 
         def wrapper_custom(*args, **kwargs):
+            if _HOSTSLIM_DIRECT and not torch.compiler.is_compiling():
+                # [hostslim] the registered op's CUDA / CPU impl is outer_wrapper -> wrapper -> func
+                return func(*args, **kwargs)
             result = (
                 getattr(torch.ops.aiter, f"{loadName}")(*args, **kwargs)
                 if input_is_tensor

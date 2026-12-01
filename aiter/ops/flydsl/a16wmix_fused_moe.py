@@ -32,6 +32,9 @@ _SKIP_BUF_ZERO = os.environ.get("AITER_A16WMIX_SKIP_BUF_ZERO", dsv41_on()) == "1
 # fused MoE 1 / 16 tokens 352 -> 370 / 367 -> 384 us, 136 tokens 681 -> 656 us, 6144 tokens 3455 -> 3183 us).
 _SKIP_PAD_N = os.environ.get("AITER_A16WMIX_SKIP_PAD_N", dsv41_on()) == "1"
 _SKIP_PAD_N_MIN_TOKENS = int(os.environ.get("AITER_A16WMIX_SKIP_PAD_N_MIN_TOKENS", "128"))
+# [kskip] gemm2 contracts only the real inter rows: its last, partly padded K tile runs the real 32-wide chunks only
+_SKIP_PAD_K = os.environ.get("AITER_A16WMIX_SKIP_PAD_K", "0") == "1"
+_SKIP_PAD_K_MIN_TOKENS = int(os.environ.get("AITER_A16WMIX_SKIP_PAD_K_MIN_TOKENS", "2"))
 _FP8_S2_FALLBACK_WARNED = False
 
 
@@ -39,7 +42,23 @@ _FP8_S2_FALLBACK_WARNED = False
 # the fp8 stage1: callable(hidden_states) -> (fp8 [tokens, model_dim], fp32 scale
 # [tokens, 1]) dequantizing as q * scale, or None.
 prequant_provider = None
+# [s2q] AITER_A16WMIX_S2_QUANT_TRITON=1: the stage-2 quant of prefill-sized batches as a multi-row Triton kernel
+# (a16wmix_s2_quant.py); ..._MIN_TOKENS (default 512) keeps decode on aiter's kernel; ..._CHECK=n compares
+_S2Q = os.environ.get("AITER_A16WMIX_S2_QUANT_TRITON", "0") == "1"
+_S2Q_MIN_TOKENS = int(os.environ.get("AITER_A16WMIX_S2_QUANT_TRITON_MIN_TOKENS", "512"))
+_S2Q_CHECK = [int(os.environ.get("AITER_A16WMIX_S2_QUANT_TRITON_CHECK", "0") or 0)]
 _PREQUANT_EVENTS = {"hit": 0, "miss": 0}
+
+
+# [cp4] accum_out_provider(hidden_states) -> a contiguous bf16 [tokens, model_dim] tensor that already holds rows to
+# add to (the shared expert output, sglang gfx942_cp4_moe.py), or None: gemm2 then atomically accumulates the routed
+# rows into it instead of into the zeroed moe_buf
+accum_out_provider = None
+
+# [s16moe] AITER_A16WMIX_S16=1 (small-M path) / AITER_A16WMIX_S16_DUMP_DIR (routing dump): SESSION 16, a16wmix_s16.py
+_s16 = None
+if os.environ.get("AITER_A16WMIX_S16", "0") == "1" or os.environ.get("AITER_A16WMIX_S16_DUMP_DIR"):
+    from aiter.ops.flydsl import a16wmix_s16 as _s16
 
 
 def _note_prequant(hit):
@@ -129,6 +148,15 @@ def fused_moe_a16wmix(
     # Preshuffling reorders w2's dims, and fp4 packs two values per byte, so recover
     # inter_dim from the byte count rather than from a shape that the layout controls.
     inter_dim = int(w2.view(torch.uint8).numel() * 2 // (experts * model_dim))
+    if _s16 is not None:  # [s16moe] a non-None result is the finished MoE output
+        _s16_out = _s16.hook(
+            hidden_states, w1, w2, topk_weights, topk_ids, w1_scale=w1_scale, w2_scale=w2_scale, situ_beta=situ_beta,
+            situ_linear_beta=situ_linear_beta, swiglu_limit=swiglu_limit, act=act, block_m=block_m,
+            w1_layout=w1_layout, tile_m=tile_m, out=out, expert_mask=expert_mask,
+            intermediate_pad=intermediate_pad, inter_dim=inter_dim,
+        )
+        if _s16_out is not None:
+            return _s16_out
     bm = int(tile_m if tile_m is not None else block_m)
     _csv = _resolve_ours_tuned(
         w_dtype="mxfp4",
@@ -323,6 +351,13 @@ def fused_moe_a16wmix(
         pad_rows=min(int(topk_ids.numel()) + min(int(topk_ids.numel()), sorting_experts) * (bm - 1), sorted_size),
     )
 
+    _cp4_acc = (
+        accum_out_provider(hidden_states)
+        if accum_out_provider is not None and out is None
+        else None
+    )  # [cp4]
+    if _cp4_acc is not None:
+        out = _cp4_acc
     flat_out = (
         moe_buf.view(-1)
         if out is None
@@ -330,7 +365,7 @@ def fused_moe_a16wmix(
     )
     # gemm2 atomic-fadd scatter requires zeroed rows; only clear live tokens.
     # moe_sorting's own kernel already zeroed moe_buf, the gemm2 target when out is None
-    if not (_SKIP_BUF_ZERO and out is None):
+    if not (_SKIP_BUF_ZERO and out is None) and _cp4_acc is None:
         moe_buf[:tokens].zero_()
 
     # fp8 stage2 (AITER_A16WMIX_FP8_S2=1): quantize the intermediate per SORTED ROW.
@@ -372,12 +407,39 @@ def fused_moe_a16wmix(
         _s2_scale = torch.empty(
             sorted_size, 1, dtype=torch.float32, device=hidden_states.device
         )
-        dynamic_per_token_scaled_quant(
-            _inter_q[:_live_max],
-            inter_sorted[:_live_max],
-            _s2_scale[:_live_max],
-            num_rows=num_valid_ids,
-        )
+        if _S2Q and tokens >= _S2Q_MIN_TOKENS:  # [s2q]
+            from aiter.ops.flydsl.a16wmix_s2_quant import s2_quant as _s2q
+
+            _s2q(_inter_q[:_live_max], inter_sorted[:_live_max], _s2_scale[:_live_max], num_valid_ids)
+            if _S2Q_CHECK[0] > 0:
+                _S2Q_CHECK[0] -= 1
+                _rq = torch.empty_like(_inter_q[:_live_max])
+                _rs = torch.empty_like(_s2_scale[:_live_max])
+                dynamic_per_token_scaled_quant(
+                    _rq, inter_sorted[:_live_max], _rs, num_rows=num_valid_ids
+                )
+                _nv = min(int(num_valid_ids[0].item()), _live_max)
+                # routed rows only: the intra-expert padding rows hold uninitialised memory, dropped by gemm2
+                _real = (sorted_ids[:_nv].to(torch.int64) & 0xFFFFFF) < tokens
+                _qe = (_inter_q[:_nv].view(torch.uint8) == _rq[:_nv].view(torch.uint8)).all(dim=1)
+                _se = (_s2_scale[:_nv].view(torch.int32) == _rs[:_nv].view(torch.int32)).squeeze(1)
+                _n = int(_real.sum().item())
+                logger.warning(
+                    "[s2q] check tokens %d rows %d/%d cols %d routed %d/%d: routed q bitexact %.6f scale bitexact "
+                    "%.6f | all rows q %.6f scale %.6f",
+                    tokens, _nv, _live_max, inter_dim, _n, int(topk_ids.numel()),
+                    _qe[_real].float().mean().item() if _n else 1.0,
+                    _se[_real].float().mean().item() if _n else 1.0,
+                    _qe.float().mean().item() if _nv else 1.0,
+                    _se.float().mean().item() if _nv else 1.0,
+                )
+        else:
+            dynamic_per_token_scaled_quant(
+                _inter_q[:_live_max],
+                inter_sorted[:_live_max],
+                _s2_scale[:_live_max],
+                num_rows=num_valid_ids,
+            )
         try:
             _w2_sref = get_sref_u8(
                 w2_scale.view(torch.uint8),
@@ -420,5 +482,10 @@ def fused_moe_a16wmix(
         tile_k=256,
         w_dtype="mxfp4",
         use_csv_config=False,
+        inter_valid=(
+            inter_dim - int(intermediate_pad)
+            if _SKIP_PAD_K and intermediate_pad and tokens >= _SKIP_PAD_K_MIN_TOKENS
+            else None
+        ),
     )
     return flat_out.view(tokens, model_dim)
