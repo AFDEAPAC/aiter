@@ -35,6 +35,20 @@ environment_variables: dict[str, tuple[Callable[[str], Any], str]] = {
     "AITER_MEGA_S1_FIXED_KPAIR": (_flag, "1"),
     # Compact dispatch producers keep two rows in flight.
     "AITER_MEGA_DISPATCH_FAST_COPY": (_flag, "1"),
+    # Build the SDMA Stage2 + combine (stage2_sdma, gfx942 bf16 rows) when an instance is
+    # built with stage2_sdma=None. Needs mori with cco SDMA and MORI_ENABLE_SDMA=1;
+    # unsupported configurations keep the default Stage2. Built instances run it for every
+    # call until set_stage2_sdma_enabled(False), which a caller serving small batches uses
+    # per call, the same way on every rank.
+    "AITER_MEGA_STAGE2_SDMA": (_flag, "0"),
+    # SDMA Stage2: sort tiles per shipped chunk.
+    "AITER_MEGA_SDMA_CHUNK_TILES": (int, "16"),
+    # SDMA Stage2: rows of the send buffer, as a multiple of max_tok_per_rank * topk;
+    # capped by the 32-bit buffer-resource range. Rows past it take the direct P2P path.
+    "AITER_MEGA_SDMA_SEND_SLACK": (float, "4.0"),
+    # Debug: polls before an SDMA Stage2 cross-rank wait traps instead of hanging
+    # (0: wait forever). Read when the kernels are compiled.
+    "AITER_MEGA_SDMA_SPIN_POLLS": (int, "0"),
     # Record a per-workgroup Stage1 timeline (see trace.py). Read per Stage1
     # compile and when an instance is built; off adds no code to the kernel.
     "AITER_MEGA_S1_TRACE": (_flag, "0"),
