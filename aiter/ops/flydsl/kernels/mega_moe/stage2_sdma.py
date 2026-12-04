@@ -16,11 +16,12 @@ rows. What differs on gfx942:
   weighting and bf16 rounding); only the epilogue's destination changes. The 8-wave mxfp8
   GEMM2 of the PR is gfx950-only. Each finished (M-block, N-block) unit bumps its chunk's
   completion counter.
-* The comm role is one extra workgroup, block 0 of the GEMM2 grid (one wave per peer, so at
-  most 4 ranks). The gfx942 Stage2 grid is cu_num x N-blocks workgroups, not one per CU, so the
-  PR's "workgroup 0 of the persistent grid" becomes an added block that is dispatched first.
-  The role must not be a separate kernel on another stream: streams can share a hardware
-  queue, and GEMM2 would then wait behind a comm kernel that waits for GEMM2.
+* There is no comm workgroup. The GEMM2 workgroup whose count completes a chunk puts it to
+  the peers after its epilogue, the one that ships the call's last chunk sends the signal and
+  flag, and the plan pushes the peers' inv entries. A workgroup held for the whole kernel (the
+  PR's workgroup 0) slows the persistent gfx942 GEMM2 far beyond its share of slots, and a comm
+  kernel on another stream can deadlock: streams can share a hardware queue, and GEMM2 would
+  then wait behind a comm kernel that waits for GEMM2.
 * Placement: ``S|R``, ``inv`` and the control words live in the mori-shmem symmetric heap
   (IPC-mapped peer VRAM), not in a cco window. On a host kernel built without
   CONFIG_DMABUF_MOVE_NOTIFY a cco window (HIP VMM) shared with peers is pinned into host DRAM
@@ -29,10 +30,11 @@ rows. What differs on gfx942:
 
 Three kernels per call on the caller's stream::
 
-    1. plan     out_row per sorted row, idx_send, tile_base, cursor, own inv; zeroes cdone
-    2. gemm2    blocks 1..: rows -> S[out_row] (written through); +1 on cdone[chunk] per unit
-                block 0, per peer: push its inv entries, put each chunk once its units are
-                done, signal on the last put, publish flags[me] on the peer
+    1. plan     out_row per sorted row, idx_send, tile_base, cursor, own inv and the peers'
+                inv entries for the rows sent to them; zeroes cdone
+    2. gemm2    rows -> S[out_row] (written through); +1 on cdone[chunk] per unit; the unit
+                completing a chunk puts it to every peer; after the last chunk, a signal-only
+                put and flags[me] on every peer
     3. combine  wait for the peers' flags and SDMA signals, reduce, publish done, counter++
 
 Rows past the end of ``S`` (``OUT_ROW_P2P``) are stored by GEMM2 straight into the origin
@@ -72,8 +74,6 @@ __all__ = ["MegaMoESdmaStage2", "sdma_stage2_unsupported_reason"]
 
 #: i32 slots between consecutive chunk-completion counters (one 128 B line each).
 CDONE_STRIDE = 32
-#: Rows per lane per loop trip when the comm kernel pushes inv entries to a peer.
-PUSH_U = 8
 #: ``out_row`` of a valid row past the end of ``S``: written through ``comb_inp``.
 OUT_ROW_P2P = -2
 #: ``inv`` of a slot whose row is in this rank's ``comb_inp``.
@@ -191,25 +191,6 @@ def spin_until_ge_i64(addr, val, *, scope, acquire=False):
     return cur
 
 
-@flyc.jit
-def spin_until_ge_i32_agent(addr, val):
-    """Agent-scope i32 spin with the ``SPIN_POLLS`` trap, for counters reset every call."""
-    cur = fx.Int32(comm_ops.load_i32_global_agent(addr))
-    if const_expr(SPIN_POLLS > 0):
-        polls = fx.Int32(0)
-        while cur < fx.Int32(val):
-            polls = polls + fx.Int32(1)
-            if polls >= fx.Int32(SPIN_POLLS):
-                _device_trap()
-            rocdl.s_sleep(1)
-            cur = fx.Int32(comm_ops.load_i32_global_agent(addr))
-    else:
-        while cur < fx.Int32(val):
-            rocdl.s_sleep(1)
-            cur = fx.Int32(comm_ops.load_i32_global_agent(addr))
-    return cur
-
-
 def _ctx(ctx, slot):
     """Slot ``slot`` of the context table at ``ctx``, as a wave-uniform i64."""
     return _uniform_i64(global_typed_ptr(ctx, T.i64, align=8)[slot])
@@ -262,8 +243,9 @@ def build_plan(
     """Kernel 1: give every valid sorted row a stable index in its rank's run; see
     ROCm/aiter#7196 ``build_plan``. ``cursor`` = [rows in the run | send_base | land_off |
     avail] per pe, then a counter of pes whose counted rows differ from ``bigcnt``'s (must
-    stay 0). Before writing anything it waits until every peer has consumed the previous
-    call (``done``), which also covers this rank's previous puts and comm kernel."""
+    stay 0). A row sent to a peer also gets its landing row written into that peer's ``inv``.
+    Before writing anything it waits until every peer has consumed the previous call
+    (``done``), which also covers this rank's previous puts."""
     dec = {
         "log2_max_tok": log2_max_tok,
         "recv_cap": recv_cap,
@@ -295,10 +277,10 @@ def build_plan(
                       f"_r{rank}", known_block_size=[BLOCK, 1, 1])
     def plan(arg_stids: fx.Int64, arg_trb: fx.Int64, arg_num_valid: fx.Int64,
         arg_tile_cnt: fx.Int64, arg_tile_base: fx.Int64, arg_cursor: fx.Int64,
-        arg_out_row: fx.Int64, arg_idx: fx.Int64, arg_inv: fx.Int64, arg_cdone: fx.Int64,
-        arg_bar: fx.Int64, arg_over: fx.Int64, arg_done: fx.Int64, arg_counter: fx.Int64,
-        arg_bigcnt: fx.Int64, arg_pair_cfg: fx.Int64, arg_parity: fx.Int64, i32_nblocks: fx.Int32,
-        i32_cdone_n: fx.Int32):
+        arg_out_row: fx.Int64, arg_idx: fx.Int64, arg_inv: fx.Int64, arg_inv_p2p: fx.Int64,
+        arg_cdone: fx.Int64, arg_bar: fx.Int64, arg_over: fx.Int64, arg_done: fx.Int64,
+        arg_counter: fx.Int64, arg_bigcnt: fx.Int64, arg_pair_cfg: fx.Int64, arg_parity: fx.Int64,
+        i32_nblocks: fx.Int32, i32_cdone_n: fx.Int32):
     # fmt: on
         tid = fx.thread_idx.x
         bid = fx.block_idx.x
@@ -460,20 +442,28 @@ def build_plan(
                     idx_buf[out_row] = slot
                     if dest_pe == fx.Int32(rank):
                         inv_buf[slot] = out_row
+                    else:
+                        inv_peer = fx.Int64(global_typed_ptr(arg_inv_p2p, T.i64, align=8)[dest_pe])
+                        land = fx.Int32(fx.ptr_load(lw(fx.Int32(OFF_LAND) + dest_pe)))
+                        comm_ops.store_i32_global_system_monotonic(
+                            inv_peer + fx.Int64(slot) * fx.Int64(4), fx.Int32(send_rows) + land + place
+                        )
             fx.barrier()
+        # The peers read these inv entries after this rank's flag; let them land first.
+        rocdl.s_waitcnt(vmcnt=0)
 
     # fmt: off
     @flyc.jit
     def launch(arg_stids: fx.Int64, arg_trb: fx.Int64, arg_num_valid: fx.Int64,
         arg_tile_cnt: fx.Int64, arg_tile_base: fx.Int64, arg_cursor: fx.Int64,
-        arg_out_row: fx.Int64, arg_idx: fx.Int64, arg_inv: fx.Int64, arg_cdone: fx.Int64,
-        arg_bar: fx.Int64, arg_over: fx.Int64, arg_done: fx.Int64, arg_counter: fx.Int64,
-        arg_bigcnt: fx.Int64, arg_pair_cfg: fx.Int64, arg_parity: fx.Int64, i32_nblocks: fx.Int32,
-        i32_cdone_n: fx.Int32, stream: fx.Stream):
+        arg_out_row: fx.Int64, arg_idx: fx.Int64, arg_inv: fx.Int64, arg_inv_p2p: fx.Int64,
+        arg_cdone: fx.Int64, arg_bar: fx.Int64, arg_over: fx.Int64, arg_done: fx.Int64,
+        arg_counter: fx.Int64, arg_bigcnt: fx.Int64, arg_pair_cfg: fx.Int64, arg_parity: fx.Int64,
+        i32_nblocks: fx.Int32, i32_cdone_n: fx.Int32, stream: fx.Stream):
     # fmt: on
         plan(arg_stids, arg_trb, arg_num_valid, arg_tile_cnt, arg_tile_base, arg_cursor,
-             arg_out_row, arg_idx, arg_inv, arg_cdone, arg_bar, arg_over, arg_done, arg_counter,
-             arg_bigcnt, arg_pair_cfg, arg_parity, i32_nblocks, i32_cdone_n).launch(
+             arg_out_row, arg_idx, arg_inv, arg_inv_p2p, arg_cdone, arg_bar, arg_over, arg_done,
+             arg_counter, arg_bigcnt, arg_pair_cfg, arg_parity, i32_nblocks, i32_cdone_n).launch(
             grid=(i32_nblocks, 1, 1), block=(BLOCK, 1, 1), stream=stream)
 
     return launch
@@ -583,14 +573,15 @@ def compile_stage2_sdma(*, model_dim: int, inter_dim: int, experts: int, topk: i
     HIDDEN_MAX: int, INTER_MAX: int, a_dtype: str, SBM: int, persist: bool, cu_num: int, g2_bhoist,
     g2_b2stage: bool, g2_ascale_pf, g2_spart, g2_deep_a_pipeline: bool, persist_strided: bool,
     scatter_vec: int, chunk_tiles: int, sr_nbytes: int, row_bytes: int, send_rows: int,
-    has_pad: bool = False):
+    ship_word: int, has_pad: bool = False):
 # fmt: on
-    """The gfx942 fused Stage2 kernel (``compile_mega_moe_stage2``) with ``send_epilog``, a per-unit
-    chunk count, and one extra workgroup, block 0, for the comm role. Block 0 is dispatched first,
-    so it is resident while the GEMM units (blocks 1..) compute; they never wait on it, so a late
-    block 0 costs overlap, not correctness. Supports the schedules gfx942 configs use: plain,
-    spatial partition, persistent (not skewed); no fixed-slot dispatch, no runtime pair skip, f32
-    CShuffle; one comm wave per peer, so at most 4 ranks."""
+    """The gfx942 fused Stage2 kernel (``compile_mega_moe_stage2``) with ``send_epilog`` and a
+    per-unit chunk count. The workgroup whose count completes a chunk puts it to every peer after
+    its epilogue; the one that ships the call's last chunk sends the signals and flags. There is
+    no comm workgroup: a block held for the whole kernel slows the persistent GEMM2 by far more
+    than its share of slots (0.16-0.73 ms at 2048-8192 tokens/rank, EP4 on MI308X). Supports the
+    schedules gfx942 configs use: plain, spatial partition, persistent (not skewed); no fixed-slot
+    dispatch, no runtime pair skip, f32 CShuffle."""
     import mori.cco.device.flydsl as cco
 
     arch = str(get_rocm_arch() or "")
@@ -610,7 +601,7 @@ def compile_stage2_sdma(*, model_dim: int, inter_dim: int, experts: int, topk: i
     if not 0 < comb_inp_nbytes < _BUFFER_OFFSET_ABI_BYTES or not 0 < sr_nbytes < _BUFFER_OFFSET_ABI_BYTES:
         raise ValueError("SDMA Stage2 buffers exceed the 32-bit buffer-resource ABI")
     if npes > 4:
-        raise ValueError(f"the comm workgroup has one wave per peer (4 waves), got npes={npes}")
+        raise ValueError(f"the SDMA Stage2 is validated for at most 4 ranks, got npes={npes}")
     log2_max_tok = max_tok.bit_length() - 1
     mask_max_tok = max_tok - 1
     g2_bhoist, g2_ascale_pf, g2_spart, g2_group_num, g2_m01, _ = _resolve_g2_knobs(
@@ -625,6 +616,7 @@ def compile_stage2_sdma(*, model_dim: int, inter_dim: int, experts: int, topk: i
     lds_peer_off = lds_weight_off + BM * 4
     lds_orow_off = lds_peer_off + npes * 8
     lds_prev_off = lds_orow_off + BM * 4  # chunk of the unit whose count is still pending, or -1
+    lds_ship_off = lds_prev_off + 4  # chunk this workgroup completed and has yet to put, or -1
     lds_bytes = lds_prev_off + 16
     if lds_bytes > 64 * 1024:
         raise ValueError(f"Stage2 LDS use {lds_bytes} exceeds 64 KiB")
@@ -637,7 +629,7 @@ def compile_stage2_sdma(*, model_dim: int, inter_dim: int, experts: int, topk: i
 
     A2_FP8 = a2_fp8_enabled() and is_f8
     kernel_name = (
-        f"megamoe_stage2_sdma942"
+        f"megamoe_stage2_sdma942gs"
         f"_t{BM}x{BN}x{BK}_sbm{SBM}_{a_dtype}_nt{int(use_nt)}"
         f"_p{int(persist)}cu{cu_num}s{int(persist_strided)}_pad{int(has_pad)}"
         f"_bh{int(g2_bhoist)}b2{int(g2_b2stage)}apf{int(g2_ascale_pf)}"
@@ -660,210 +652,193 @@ def compile_stage2_sdma(*, model_dim: int, inter_dim: int, experts: int, topk: i
         lds = fx.SharedAllocator().allocate(SharedStorage).peek()
         lds_base_i32 = fx.Int32(fx.ptrtoint(lds.buf.ptr))
 
-        def comm_role():
-            """One wave per peer: push the peer's inv entries for the rows I send it, put each
-            finished chunk of my run for it into its R, the completion signal with the last put
-            (or alone), then flags[me] on the peer = the call number."""
-            peer = fx.Int32(wave)
-            is_lane0 = lane == fx.Int32(0)
-            queue = fx.Int32(0)
-            if (peer < fx.Int32(npes)) & (peer != fx.Int32(rank)):
-                arg_dev_comm = _ctx(arg_ctx, CTX_DEV_COMM)
-                arg_ctl = _ctx(arg_ctx, CTX_CTL)
-                arg_cdone = _ctx(arg_ctx, CTX_CDONE)
-                sdma = cco.DevComm(arg_dev_comm).sdma()
-                phase = load_i64(fx.Int64(arg_ctl) + fx.Int64(CTL_COUNTER * 8), scope=SYS) + fx.Int64(1)
-                tile_base_buf = ptr_buf_tensor(_ctx(arg_ctx, CTX_TILE_BASE), fx.Int32)
-                idx_buf = ptr_buf_tensor(_ctx(arg_ctx, CTX_IDX), fx.Int32)
-                cursor_buf = ptr_buf_tensor(_ctx(arg_ctx, CTX_CURSOR), fx.Int32)
-                cnt = cursor_buf[peer]
-                run0 = fx.Int32(rocdl.readfirstlane(T.i32, cursor_buf[fx.Int32(npes) + peer]))
-                land_run0 = fx.Int32(rocdl.readfirstlane(T.i32, cursor_buf[fx.Int32(2 * npes) + peer]))
-                inv_peer = _peer_addr(_ctx(arg_ctx, CTX_INV_P2P), peer)
-                sr_peer = _peer_addr(_ctx(arg_ctx, CTX_SR_P2P), peer)
-                ctl_peer = _peer_addr(_ctx(arg_ctx, CTX_CTL_P2P), peer)
-                sr_mine = _ctx(arg_ctx, CTX_SR)
-                land0 = fx.Int32(send_rows) + land_run0
-                for base in range(fx.Int32(0), cnt, fx.Int32(64 * PUSH_U)):
-                    ok, js, slots = [], [], []
-                    for u in range_constexpr(PUSH_U):
-                        j = base + fx.Int32(u * 64) + lane
-                        in_run = j < cnt
-                        ok.append(in_run)
-                        js.append(j)
-                        slots.append(idx_buf[run0 + in_run.select(j, fx.Int32(0))])
-                    for u in range_constexpr(PUSH_U):
-                        if ok[u]:
-                            comm_ops.store_i32_global_system_monotonic(
-                                inv_peer + fx.Int64(slots[u]) * fx.Int64(4), land0 + js[u]
-                            )
-                rocdl.s_waitcnt(vmcnt=0)
+        bx_i32 = fx.block_idx.x
+        k_bytes = fx.Int32(i32_inter) // fx.Int32(1 if is_f8 else 2)
+        trb_buf = ptr_buf_tensor(arg_trb, fx.Int32)
+        stids_buf = ptr_buf_tensor(arg_stids, fx.Int32)
+        sweights_buf = ptr_buf_tensor(arg_sweights, fx.Float32)
+        p2p_table = ptr_buf_tensor(arg_p2p_comb_inp, fx.Int64)
+        if tx_i32 < fx.Int32(npes):
+            peer_base = p2p_table[tx_i32]
+            fx.ptr_store(
+                peer_base,
+                lds_typed_ptr(fx.Int32(lds_peer_off) + tx_i32 * fx.Int32(8), T.i64, align=8),
+            )
+        prev_ptr = lds_typed_ptr(fx.Int32(lds_prev_off), T.i32, align=4)
+        ship_ptr = lds_typed_ptr(fx.Int32(lds_ship_off), T.i32, align=4)
+        if tx_i32 == fx.Int32(0):
+            fx.ptr_store(fx.Int32(-1), prev_ptr)
+            fx.ptr_store(fx.Int32(-1), ship_ptr)
+        cumsum0 = global_typed_ptr(arg_cumsum, T.i32)[0]
+        total_tiles = (cumsum0 + fx.Int32(SBM - 1)) // fx.Int32(SBM)
+        total_m_blocks = (cumsum0 + fx.Int32(BM - 1)) // fx.Int32(BM)
+        n_chunks = (total_tiles + fx.Int32(chunk_tiles - 1)) // fx.Int32(chunk_tiles)
 
-                num_valid = global_typed_ptr(arg_cumsum, T.i32)[0]
-                total_tiles = (num_valid + fx.Int32(SBM - 1)) // fx.Int32(SBM)
-                total_mb = (num_valid + fx.Int32(BM - 1)) // fx.Int32(BM)
-                n_chunks = (total_tiles + fx.Int32(chunk_tiles - 1)) // fx.Int32(chunk_tiles)
-                last = n_chunks - fx.Int32(1)
-                rb = fx.Int64(row_bytes)
-                for ci in range(fx.Int32(0), n_chunks, fx.Int32(1)):
-                    t0 = ci * fx.Int32(chunk_tiles)
-                    t1 = t0 + fx.Int32(chunk_tiles)
-                    t1 = (t1 < total_tiles).select(t1, total_tiles)
-                    mb_lo = t0 * fx.Int32(MB_PER_TILE)
-                    mb_hi = t1 * fx.Int32(MB_PER_TILE)
-                    mb_hi = (mb_hi < total_mb).select(mb_hi, total_mb)
-                    if is_lane0:
-                        spin_until_ge_i32_agent(
-                            fx.Int64(arg_cdone) + fx.Int64(ci) * fx.Int64(CDONE_STRIDE * 4),
-                            (mb_hi - mb_lo) * num_n_blocks,
-                        )
-                    comm_ops.fence_agent_acquire()
-                    lo = tile_base_buf[t0 * fx.Int32(npes) + peer]
-                    hi = tile_base_buf[t1 * fx.Int32(npes) + peer]
-                    dst = sr_peer + (fx.Int64(land0) + fx.Int64(lo)) * rb
-                    src = sr_mine + (fx.Int64(run0) + fx.Int64(lo)) * rb
-                    nbytes = fx.Int64(hi - lo) * rb
-                    if (hi > lo) & is_lane0:
-                        if ci == last:
-                            sdma.put_ptr(peer, dst, src, nbytes, queue, coop=cco.CoopScope.THREAD,
-                                         remote_signal=True)
-                        else:
-                            sdma.put_ptr(peer, dst, src, nbytes, queue, coop=cco.CoopScope.THREAD)
-                if is_lane0:
-                    t_last = last * fx.Int32(chunk_tiles)
-                    t_last = (t_last > fx.Int32(0)).select(t_last, fx.Int32(0))
-                    lo_l = tile_base_buf[t_last * fx.Int32(npes) + peer]
-                    hi_l = tile_base_buf[total_tiles * fx.Int32(npes) + peer]
-                    if (n_chunks <= fx.Int32(0)) | (hi_l <= lo_l):
-                        sdma.put_ptr(
-                            peer,
-                            ctl_peer + fx.Int64((CTL_SIG + rank) * 8),
-                            fx.Int64(arg_ctl) + fx.Int64((CTL_SIG + peer) * 8),
-                            fx.Int64(4),
-                            queue,
-                            coop=cco.CoopScope.THREAD,
-                            remote_signal=True,
-                        )
+        def chunk_tile_range(ci):
+            t0 = ci * fx.Int32(chunk_tiles)
+            t1 = t0 + fx.Int32(chunk_tiles)
+            return t0, (t1 < total_tiles).select(t1, total_tiles)
+
+        def ship_final():
+            """A signal-only put, then flags[me] = the call number, to every peer. Runs once every
+            data put of the call is queued; a queue completes in order, so the signal follows them."""
+            sdma = cco.DevComm(_ctx(arg_ctx, CTX_DEV_COMM)).sdma()
+            ctl = _ctx(arg_ctx, CTX_CTL)
+            phase = load_i64(fx.Int64(ctl) + fx.Int64(CTL_COUNTER * 8), scope=SYS) + fx.Int64(1)
+            for peer in range_constexpr(npes):
+                if const_expr(peer != rank):
+                    ctl_peer = _peer_addr(_ctx(arg_ctx, CTX_CTL_P2P), fx.Int32(peer))
+                    sdma.put_ptr(fx.Int32(peer), ctl_peer + fx.Int64((CTL_SIG + rank) * 8),
+                                 fx.Int64(ctl) + fx.Int64((CTL_SIG + peer) * 8), fx.Int64(4),
+                                 fx.Int32(0), coop=cco.CoopScope.THREAD, remote_signal=True)
                     comm_ops.store_i64_global_system(
                         ctl_peer + fx.Int64((CTL_FLAGS + rank) * 8), phase
                     )
 
-        def gemm_role():
-            bx_i32 = fx.block_idx.x - fx.Int32(1)
-            k_bytes = fx.Int32(i32_inter) // fx.Int32(1 if is_f8 else 2)
-            trb_buf = ptr_buf_tensor(arg_trb, fx.Int32)
-            stids_buf = ptr_buf_tensor(arg_stids, fx.Int32)
-            sweights_buf = ptr_buf_tensor(arg_sweights, fx.Float32)
-            p2p_table = ptr_buf_tensor(arg_p2p_comb_inp, fx.Int64)
-            if tx_i32 < fx.Int32(npes):
-                peer_base = p2p_table[tx_i32]
-                fx.ptr_store(
-                    peer_base,
-                    lds_typed_ptr(fx.Int32(lds_peer_off) + tx_i32 * fx.Int32(8), T.i64, align=8),
-                )
-            prev_ptr = lds_typed_ptr(fx.Int32(lds_prev_off), T.i32, align=4)
+        def ship_pending():
+            """Thread 0: put the chunk this workgroup completed into every peer's R, count it as
+            shipped, and send the signals and flags if it was the call's last."""
             if tx_i32 == fx.Int32(0):
-                fx.ptr_store(fx.Int32(-1), prev_ptr)
+                ci = fx.Int32(fx.ptr_load(ship_ptr))
+                if ci >= fx.Int32(0):
+                    fx.ptr_store(fx.Int32(-1), ship_ptr)
+                    t0, t1 = chunk_tile_range(ci)
+                    sdma = cco.DevComm(_ctx(arg_ctx, CTX_DEV_COMM)).sdma()
+                    tile_base_buf = ptr_buf_tensor(_ctx(arg_ctx, CTX_TILE_BASE), fx.Int32)
+                    cursor_buf = ptr_buf_tensor(_ctx(arg_ctx, CTX_CURSOR), fx.Int32)
+                    sr_mine = _ctx(arg_ctx, CTX_SR)
+                    rb = fx.Int64(row_bytes)
+                    for peer in range_constexpr(npes):
+                        if const_expr(peer != rank):
+                            run0 = cursor_buf[fx.Int32(npes + peer)]
+                            land0 = fx.Int32(send_rows) + cursor_buf[fx.Int32(2 * npes + peer)]
+                            lo = tile_base_buf[t0 * fx.Int32(npes) + fx.Int32(peer)]
+                            hi = tile_base_buf[t1 * fx.Int32(npes) + fx.Int32(peer)]
+                            sr_peer = _peer_addr(_ctx(arg_ctx, CTX_SR_P2P), fx.Int32(peer))
+                            if hi > lo:
+                                sdma.put_ptr(
+                                    fx.Int32(peer), sr_peer + (fx.Int64(land0) + fx.Int64(lo)) * rb,
+                                    sr_mine + (fx.Int64(run0) + fx.Int64(lo)) * rb,
+                                    fx.Int64(hi - lo) * rb, fx.Int32(0), coop=cco.CoopScope.THREAD,
+                                )
+                    shipped = fx.Int32(comm_ops.atomic_add_agent(
+                        _ctx(arg_ctx, CTX_CDONE) + fx.Int64(ship_word * 4), fx.Int32(1)
+                    ))
+                    if shipped + fx.Int32(1) == n_chunks:
+                        ship_final()
 
-            def publish_prev():
-                """Count the previous unit toward its chunk. Its stores are written through and
-                have retired by now: the caller waited for vmcnt 0 after this unit's K loop."""
-                if tx_i32 == fx.Int32(0):
-                    prev = fx.Int32(fx.ptr_load(prev_ptr))
-                    if prev >= fx.Int32(0):
-                        comm_ops.atomic_add_agent(
-                            _ctx(arg_ctx, CTX_CDONE) + fx.Int64(prev) * fx.Int64(CDONE_STRIDE * 4),
-                            fx.Int32(1),
-                        )
+        def publish_prev():
+            """Count the previous unit toward its chunk. Its stores are written through and have
+            retired by now: the caller waited for vmcnt 0 after this unit's K loop. Returns, on
+            thread 0, the chunk and the counter before the add; the caller tests for completion
+            after the epilogue, so the atomic's round trip overlaps it."""
+            pv = fx.Int32(-1)
+            od = fx.Int32(-1)
+            if tx_i32 == fx.Int32(0):
+                prev = fx.Int32(fx.ptr_load(prev_ptr))
+                if prev >= fx.Int32(0):
+                    od = fx.Int32(comm_ops.atomic_add_agent(
+                        _ctx(arg_ctx, CTX_CDONE) + fx.Int64(prev) * fx.Int64(CDONE_STRIDE * 4),
+                        fx.Int32(1),
+                    ))
+                    pv = prev
+            return pv, od
 
-            def issue_all_a_loads(m_row0):
-                for slot in range_constexpr(kStages):
-                    issue_a_load_lds_dt(arg_aq, lds_base_i32, slot, slot, m_row0, wave, lane,
-                        is_f8, KH_TILE_A, k_bytes, BM=BM)
+        def mark_if_complete(pv, od):
+            if (tx_i32 == fx.Int32(0)) & (pv >= fx.Int32(0)):
+                t0, t1 = chunk_tile_range(pv)
+                mb_hi = t1 * fx.Int32(MB_PER_TILE)
+                mb_hi = (mb_hi < total_m_blocks).select(mb_hi, total_m_blocks)
+                if od + fx.Int32(1) == (mb_hi - t0 * fx.Int32(MB_PER_TILE)) * num_n_blocks:
+                    fx.ptr_store(pv, ship_ptr)
 
-            def run_unit(unit_bx, m_block_idx):
-                m_row = m_block_idx * fx.Int32(BM)
-                sort_block_idx = m_row // fx.Int32(SBM)
-                row_in_sort_block = m_row - sort_block_idx * fx.Int32(SBM)
-                srcmap_row_base = trb_buf[sort_block_idx] + row_in_sort_block
-                if tx_i32 < fx.Int32(BM):
-                    sorted_pos = srcmap_row_base + tx_i32
-                    packed = stids_buf[sorted_pos]
-                    weight = sweights_buf[sorted_pos]
-                    orow = global_typed_ptr(_ctx(arg_ctx, CTX_OUT_ROW), T.i32)[m_row + tx_i32]
-                    fx.ptr_store(packed, lds_typed_ptr(fx.Int32(lds_packed_off) + tx_i32 * fx.Int32(4), T.i32, align=4))
-                    fx.ptr_store(weight, lds_typed_ptr(fx.Int32(lds_weight_off) + tx_i32 * fx.Int32(4), T.f32, align=4))
-                    fx.ptr_store(orow, lds_typed_ptr(fx.Int32(lds_orow_off) + tx_i32 * fx.Int32(4), T.i32, align=4))
-                # fmt: off
-                accm_vecs, m_row, n_block_idx, _n_out_rt = gemm2_compute_v2(lds_base_i32, arg_ascale, arg_bq,
-                    arg_bscale, arg_eids, arg_aq, i32_max_m_blocks, unit_bx, lane, wave, i32_inter, i32_hidden,
-                    i32_kpad, i32_npad, BM=BM, BN=BN, BK=BK, use_nt=use_nt, INTER_MAX=INTER_MAX, aStages=aStages,
-                    a_dtype=a_dtype, has_pad=has_pad, SBM=SBM, g2_bhoist=g2_bhoist, g2_b2stage=g2_b2stage,
-                    g2_ascale_pf=g2_ascale_pf, g2_deep_a_pipeline=g2_deep_a_pipeline,
-                    expert_offset=_expert_offset, w2_sref=arg_w2_sref if A2_FP8 else None)
-                # The previous unit's stores drained during this unit's K loop: count it now
-                # instead of stalling on them right after its epilogue.
-                rocdl.s_waitcnt(vmcnt=0)
-                fx.barrier()
-                publish_prev()
-                send_epilog(lds_base_i32, accm_vecs, n_block_idx, wave, lane, BM=BM, BN=BN, npes=npes,
-                    topk=topk, log2_max_tok=log2_max_tok, mask_max_tok=mask_max_tok, recv_cap=recv_cap,
-                    comb_inp_nbytes=comb_inp_nbytes, sr_nbytes=sr_nbytes, row_bytes=row_bytes,
-                    lds_packed_off=lds_packed_off, lds_weight_off=lds_weight_off, lds_peer_off=lds_peer_off,
-                    lds_orow_off=lds_orow_off, ctx=arg_ctx, scatter_vec=scatter_vec)
-                # fmt: on
-                if tx_i32 == fx.Int32(0):
-                    fx.ptr_store((m_block_idx * fx.Int32(BM)) // fx.Int32(MB_PER_CHUNK_ROWS), prev_ptr)
+        def issue_all_a_loads(m_row0):
+            for slot in range_constexpr(kStages):
+                issue_a_load_lds_dt(arg_aq, lds_base_i32, slot, slot, m_row0, wave, lane,
+                    is_f8, KH_TILE_A, k_bytes, BM=BM)
 
-            def run_any_unit(unit_bx, m_block_idx):
-                issue_all_a_loads(m_block_idx * fx.Int32(BM))
-                rocdl.sched_barrier(0)
-                run_unit(unit_bx, m_block_idx)
-
-            cumsum0 = global_typed_ptr(arg_cumsum, T.i32)[0]
-            total_m_blocks = (cumsum0 + fx.Int32(BM - 1)) // fx.Int32(BM)
-            if const_expr(not persist and g2_spart <= 0):
-                bound = total_m_blocks * fx.Int32(num_n_blocks)
-                if fx.Int32(bx_i32) < bound:
-                    run_any_unit(bx_i32, bx_i32 // num_n_blocks)
-            elif const_expr(not persist):
-                bound = total_m_blocks * fx.Int32(num_n_blocks)
-                if fx.Int32(bx_i32) < bound:
-                    m_block_idx, n_block_idx = _spart_output_tile_index(
-                        bx_i32, total_m_blocks, num_n_blocks, g2_group_num, g2_m01
-                    )
-                    unit_bx = m_block_idx * fx.Int32(num_n_blocks) + n_block_idx
-                    run_any_unit(unit_bx, m_block_idx)
-            else:
-                m_slot = bx_i32 // fx.Int32(num_n_blocks)
-                n_block = bx_i32 - m_slot * fx.Int32(num_n_blocks)
-                if const_expr(persist_strided):
-                    diff = total_m_blocks - m_slot
-                    rem = (diff > fx.Int32(0)).select(diff, fx.Int32(0))
-                    n_iters = (rem + fx.Int32(cu_num - 1)) // fx.Int32(cu_num)
-                else:
-                    tiles_per_slot = (total_m_blocks + fx.Int32(cu_num - 1)) // fx.Int32(cu_num)
-                    m_tile0 = m_slot * tiles_per_slot
-                    diff = total_m_blocks - m_tile0
-                    rem = (diff > fx.Int32(0)).select(diff, fx.Int32(0))
-                    n_iters = (rem < tiles_per_slot).select(rem, tiles_per_slot)
-                for _it in range(fx.Int32(0), n_iters, fx.Int32(1)):
-                    if const_expr(persist_strided):
-                        m_block = m_slot + fx.Int32(_it) * fx.Int32(cu_num)
-                    else:
-                        m_block = m_tile0 + fx.Int32(_it)
-                    unit_bx = m_block * fx.Int32(num_n_blocks) + n_block
-                    fx.barrier()
-                    if fx.Int32(m_block) < total_m_blocks:
-                        run_any_unit(unit_bx, m_block)
+        def run_unit(unit_bx, m_block_idx):
+            m_row = m_block_idx * fx.Int32(BM)
+            sort_block_idx = m_row // fx.Int32(SBM)
+            row_in_sort_block = m_row - sort_block_idx * fx.Int32(SBM)
+            srcmap_row_base = trb_buf[sort_block_idx] + row_in_sort_block
+            if tx_i32 < fx.Int32(BM):
+                sorted_pos = srcmap_row_base + tx_i32
+                packed = stids_buf[sorted_pos]
+                weight = sweights_buf[sorted_pos]
+                orow = global_typed_ptr(_ctx(arg_ctx, CTX_OUT_ROW), T.i32)[m_row + tx_i32]
+                fx.ptr_store(packed, lds_typed_ptr(fx.Int32(lds_packed_off) + tx_i32 * fx.Int32(4), T.i32, align=4))
+                fx.ptr_store(weight, lds_typed_ptr(fx.Int32(lds_weight_off) + tx_i32 * fx.Int32(4), T.f32, align=4))
+                fx.ptr_store(orow, lds_typed_ptr(fx.Int32(lds_orow_off) + tx_i32 * fx.Int32(4), T.i32, align=4))
+            # fmt: off
+            accm_vecs, m_row, n_block_idx, _n_out_rt = gemm2_compute_v2(lds_base_i32, arg_ascale, arg_bq,
+                arg_bscale, arg_eids, arg_aq, i32_max_m_blocks, unit_bx, lane, wave, i32_inter, i32_hidden,
+                i32_kpad, i32_npad, BM=BM, BN=BN, BK=BK, use_nt=use_nt, INTER_MAX=INTER_MAX, aStages=aStages,
+                a_dtype=a_dtype, has_pad=has_pad, SBM=SBM, g2_bhoist=g2_bhoist, g2_b2stage=g2_b2stage,
+                g2_ascale_pf=g2_ascale_pf, g2_deep_a_pipeline=g2_deep_a_pipeline,
+                expert_offset=_expert_offset, w2_sref=arg_w2_sref if A2_FP8 else None)
+            # The previous unit's stores drained during this unit's K loop: count it now
+            # instead of stalling on them right after its epilogue.
             rocdl.s_waitcnt(vmcnt=0)
             fx.barrier()
-            publish_prev()
+            pub = publish_prev()
+            send_epilog(lds_base_i32, accm_vecs, n_block_idx, wave, lane, BM=BM, BN=BN, npes=npes,
+                topk=topk, log2_max_tok=log2_max_tok, mask_max_tok=mask_max_tok, recv_cap=recv_cap,
+                comb_inp_nbytes=comb_inp_nbytes, sr_nbytes=sr_nbytes, row_bytes=row_bytes,
+                lds_packed_off=lds_packed_off, lds_weight_off=lds_weight_off, lds_peer_off=lds_peer_off,
+                lds_orow_off=lds_orow_off, ctx=arg_ctx, scatter_vec=scatter_vec)
+            # fmt: on
+            if tx_i32 == fx.Int32(0):
+                fx.ptr_store((m_block_idx * fx.Int32(BM)) // fx.Int32(MB_PER_CHUNK_ROWS), prev_ptr)
+            mark_if_complete(pub[0], pub[1])
+            ship_pending()
 
-        if fx.block_idx.x == fx.Int32(0):
-            comm_role()
+        def run_any_unit(unit_bx, m_block_idx):
+            issue_all_a_loads(m_block_idx * fx.Int32(BM))
+            rocdl.sched_barrier(0)
+            run_unit(unit_bx, m_block_idx)
+
+        if const_expr(not persist and g2_spart <= 0):
+            bound = total_m_blocks * fx.Int32(num_n_blocks)
+            if fx.Int32(bx_i32) < bound:
+                run_any_unit(bx_i32, bx_i32 // num_n_blocks)
+        elif const_expr(not persist):
+            bound = total_m_blocks * fx.Int32(num_n_blocks)
+            if fx.Int32(bx_i32) < bound:
+                m_block_idx, n_block_idx = _spart_output_tile_index(
+                    bx_i32, total_m_blocks, num_n_blocks, g2_group_num, g2_m01
+                )
+                unit_bx = m_block_idx * fx.Int32(num_n_blocks) + n_block_idx
+                run_any_unit(unit_bx, m_block_idx)
         else:
-            gemm_role()
+            m_slot = bx_i32 // fx.Int32(num_n_blocks)
+            n_block = bx_i32 - m_slot * fx.Int32(num_n_blocks)
+            if const_expr(persist_strided):
+                diff = total_m_blocks - m_slot
+                rem = (diff > fx.Int32(0)).select(diff, fx.Int32(0))
+                n_iters = (rem + fx.Int32(cu_num - 1)) // fx.Int32(cu_num)
+            else:
+                tiles_per_slot = (total_m_blocks + fx.Int32(cu_num - 1)) // fx.Int32(cu_num)
+                m_tile0 = m_slot * tiles_per_slot
+                diff = total_m_blocks - m_tile0
+                rem = (diff > fx.Int32(0)).select(diff, fx.Int32(0))
+                n_iters = (rem < tiles_per_slot).select(rem, tiles_per_slot)
+            for _it in range(fx.Int32(0), n_iters, fx.Int32(1)):
+                if const_expr(persist_strided):
+                    m_block = m_slot + fx.Int32(_it) * fx.Int32(cu_num)
+                else:
+                    m_block = m_tile0 + fx.Int32(_it)
+                unit_bx = m_block * fx.Int32(num_n_blocks) + n_block
+                fx.barrier()
+                if fx.Int32(m_block) < total_m_blocks:
+                    run_any_unit(unit_bx, m_block)
+        rocdl.s_waitcnt(vmcnt=0)
+        fx.barrier()
+        pub = publish_prev()
+        mark_if_complete(pub[0], pub[1])
+        ship_pending()
+        if (bx_i32 == fx.Int32(0)) & (tx_i32 == fx.Int32(0)) & (n_chunks <= fx.Int32(0)):
+            ship_final()
 
     # fmt: off
     @flyc.jit
@@ -875,7 +850,7 @@ def compile_stage2_sdma(*, model_dim: int, inter_dim: int, experts: int, topk: i
         stream: fx.Stream):
     # fmt: on
         num_n_blocks = fx.Int32(i32_hidden) // fx.Int32(BN)
-        grid_x = i32_grid_blocks * num_n_blocks + fx.Int32(1)
+        grid_x = i32_grid_blocks * num_n_blocks
         kernel_sdma(
             arg_aq, arg_ascale, arg_bq, arg_bscale, arg_eids, arg_cumsum, arg_stids, arg_sweights,
             arg_trb, arg_p2p_comb_inp, i32_max_m_blocks, i32_inter, i32_hidden, i32_kpad, i32_npad,
@@ -1011,7 +986,7 @@ def sdma_stage2_unsupported_reason(moe):
     if moe._s1_fixed_slot:
         return "needs the compact (indexed) Stage1 dispatch"
     if moe.world_size > 4:
-        return f"the comm workgroup has one wave per peer: needs world_size <= 4, got {moe.world_size}"
+        return f"validated for at most 4 ranks, got world_size={moe.world_size}"
     for e in moe._bundle_plan.entries:
         c = e.config
         if c.p2p_quant != "none":
@@ -1147,7 +1122,10 @@ class MegaMoESdmaStage2:
         self.tile_cnt = torch.zeros(self.max_tiles * self.npes, **i32)
         self.tile_base = torch.zeros((self.max_tiles + 1) * self.npes, **i32)
         self.cursor = torch.zeros(4 * self.npes + 1, **i32)
-        self.cdone = torch.zeros((self.max_tiles + 1) * CDONE_STRIDE, **i32)
+        # One line per chunk counter, then the shipped-chunks counter; the plan zeroes them all.
+        n_chunk_lines = (self.max_tiles + self.chunk_tiles - 1) // self.chunk_tiles + 1
+        self.ship_word = n_chunk_lines * CDONE_STRIDE
+        self.cdone = torch.zeros(self.ship_word + CDONE_STRIDE, **i32)
         n_cu = torch.cuda.get_device_properties(dev).multi_processor_count
         self.plan_bar = torch.zeros((n_cu // BAR_GROUP + 2) * BAR_STRIDE, dtype=torch.int64, device=dev)
         self.combine_fin = torch.zeros(1, **i32)
@@ -1189,7 +1167,6 @@ class MegaMoESdmaStage2:
 
     def _plan_args(self, s_fx):
         moe, op = self.moe, self.moe._s1_op
-        n_chunks = (self.max_tiles + self.chunk_tiles - 1) // self.chunk_tiles + 1
         return (
             fx.Int64(op.srcmap_em.data_ptr()),
             fx.Int64(op.tile_row_base.data_ptr()),
@@ -1200,6 +1177,7 @@ class MegaMoESdmaStage2:
             fx.Int64(self.out_row.data_ptr()),
             fx.Int64(self.idx_send.data_ptr()),
             fx.Int64(self.inv.data_ptr()),
+            fx.Int64(self.inv_p2p.data_ptr()),
             fx.Int64(self.cdone.data_ptr()),
             fx.Int64(self.plan_bar.data_ptr()),
             fx.Int64(self.overflow.data_ptr()),
@@ -1209,7 +1187,7 @@ class MegaMoESdmaStage2:
             fx.Int64(moe._s1_dispatch_workspace["fanout_pair_config"].data_ptr()),
             fx.Int64(moe._s1_epoch_parity.data_ptr()),
             fx.Int32(self.plan_blocks),
-            fx.Int32(min(self.cdone.numel(), n_chunks * CDONE_STRIDE)),
+            fx.Int32(self.cdone.numel()),
             s_fx,
         )
 
@@ -1258,7 +1236,7 @@ class MegaMoESdmaStage2:
                 g2_b2stage=g2_b2stage, g2_ascale_pf=g2_ascale_pf, g2_spart=g2_spart,
                 g2_deep_a_pipeline=g2_deep_a_pipeline, persist_strided=persist_strided,
                 scatter_vec=scatter_vec, chunk_tiles=self.chunk_tiles, sr_nbytes=self.sr_nbytes,
-                row_bytes=self.row_bytes, send_rows=self.send_rows,
+                row_bytes=self.row_bytes, send_rows=self.send_rows, ship_word=self.ship_word,
             )
             key = tuple(sorted(kw.items()))
             launch = _G2S_LAUNCH_CACHE.get(key)
@@ -1296,7 +1274,7 @@ class MegaMoESdmaStage2:
         _preload_compiled(self._combine, *self._combine_args(self.max_tok, s_fx))
 
     def run(self, run_tokens, config, stream):
-        """Plan, GEMM2 + SDMA (comm role in GEMM2's block 0), combine, all on ``stream``. Returns
+        """Plan, GEMM2 + SDMA (chunks put by the GEMM2 workgroups), combine, all on ``stream``. Returns
         the ``[max_tok_per_rank, hidden]`` output; rows ``[0, run_tokens)`` are valid."""
         bm = int(config.stage2.block_m)
         s_fx = fx.Stream(stream.cuda_stream)
