@@ -25,8 +25,9 @@ rows. What differs on gfx942:
 * Placement: ``S|R``, ``inv`` and the control words live in the mori-shmem symmetric heap
   (IPC-mapped peer VRAM), not in a cco window. On a host kernel built without
   CONFIG_DMABUF_MOVE_NOTIFY a cco window (HIP VMM) shared with peers is pinned into host DRAM
-  (mori known issue 1); the shmem heap is not. cco is used only for its SDMA queues
-  (``put_ptr`` on raw addresses) and their completion signal counters.
+  (mori known issue 1); the shmem heap is not. cco is used only for its SDMA queues and their
+  completion signal counters: GEMM2 writes the queue packets itself (``sdma_put``, mori's
+  single-lane put inline), and the combine waits with cco's ``wait_signal``.
 
 Three kernels per call on the caller's stream::
 
@@ -101,7 +102,18 @@ CTL_WORDS = 64
 #: argument instead of eleven: arguments live across the K loop cost SGPRs).
 CTX_OUT_ROW, CTX_SR, CTX_CDONE, CTX_INV_P2P, CTX_CURSOR, CTX_TILE_BASE = 0, 1, 2, 3, 4, 5
 CTX_IDX, CTX_SR_P2P, CTX_CTL, CTX_CTL_P2P, CTX_DEV_COMM = 6, 7, 8, 9, 10
-CTX_SLOTS = 16
+#: Per peer: the address of its SDMA queue's device handle, and of this rank's signal slot in its pool.
+CTX_QH, CTX_SIGT = 11, 15
+CTX_SLOTS = 20
+
+# mori v1.2.5 layouts (include/mori/cco/cco.hpp), for putting without a call into mori: ccoDevComm has
+# lsaRank at 12 and its ccoSdmaContext at 168 = {u32 sdmaNumQueue; handle** deviceHandles @ +8;
+# u64* signalBuf @ +16; u64** peerSignalPtrs @ +24}. A queue handle is {u32* queueBuf @0; u64* rptr @8;
+# u64* wptr @16; u64* doorbell @24; u64* cachedWptr @32; u64* committedWptr @40; u64 cachedHwReadIndex
+# @48}. A put is one 32 B COPY_LINEAR unit, plus one 32 B ATOMIC unit (add 1) when it signals.
+DEVCOMM_SDMA_OFF = 168
+SDMA_QUEUE_BYTES = 256 * 1024
+SDMA_UNIT = 32
 
 
 def _align(n):
@@ -132,6 +144,111 @@ def _device_trap():
 
 def _store_i64_global(addr_i64, val):
     fx.ptr_store(fx.Int64(val), comm_ops._to_ptr_global(addr_i64, fx.Int64, 8))
+
+
+def resolve_sdma_targets(dev_comm, rank, npes):
+    """Per peer, (address of its queue-0 device handle, address of this rank's signal slot in its
+    pool), read from the devComm in device memory. Raises unless the fields it can check match."""
+    import ctypes
+    import struct
+
+    path = next(ln.split()[-1] for ln in open("/proc/self/maps") if "libamdhip64.so" in ln)
+    hip = ctypes.CDLL(path)
+
+    def read(addr, n):
+        buf = (ctypes.c_uint8 * n)()
+        rc = hip.hipMemcpy(buf, ctypes.c_void_p(addr), ctypes.c_size_t(n), 2)  # device to host
+        if rc != 0:
+            raise RuntimeError(f"hipMemcpy of the devComm failed: {rc}")
+        return bytes(buf)
+
+    raw = read(dev_comm.ptr, DEVCOMM_SDMA_OFF + 32)
+    _rank, world, lsa_size, lsa_rank = struct.unpack_from("<iiii", raw, 0)
+    nq = struct.unpack_from("<I", raw, DEVCOMM_SDMA_OFF)[0]
+    handles_at, _sig, peer_sig_at = struct.unpack_from("<QQQ", raw, DEVCOMM_SDMA_OFF + 8)
+    want = (dev_comm.world_size, dev_comm.lsa_size, dev_comm.lsa_rank, dev_comm.sdma_num_queue)
+    got = (world, lsa_size, lsa_rank, nq)
+    if got != want or lsa_size != npes or lsa_rank != rank or not handles_at or not peer_sig_at:
+        raise RuntimeError(f"unexpected mori devComm layout: {got}, expected {want}")
+    handles = struct.unpack_from(f"<{lsa_size * nq}Q", read(handles_at, 8 * lsa_size * nq))
+    peer_sig = struct.unpack_from(f"<{lsa_size}Q", read(peer_sig_at, 8 * lsa_size))
+    targets = []
+    for peer in range(npes):
+        if peer == rank:
+            targets.append((0, 0))
+            continue
+        if not all(struct.unpack_from("<7Q", read(handles[peer * nq], 56))[:6]):
+            raise RuntimeError(f"peer {peer}: SDMA queue handle with a null pointer")
+        targets.append((handles[peer * nq], peer_sig[peer] + 8 * lsa_rank * nq))
+    return targets
+
+
+def _load_plain_i64(addr):
+    return fx.Int64(global_typed_ptr(addr, T.i64, align=8)[0])
+
+
+def _store_plain_i32(addr, val):
+    fx.ptr_store(fx.Int32(val), comm_ops._to_ptr_global(addr, fx.Int32, 4))
+
+
+def _store_relaxed_i64(addr, val, scope):
+    fx.generic_store(comm_ops._to_ptr_global(addr, fx.Int64, 8), fx.Int64(val),
+                     memory_order=fx.AtomicOrdering.Monotonic, syncscope=scope)
+
+
+def sdma_put(handle, src, dst, nbytes, signal=None):
+    """mori's single-lane put (``ccoSdmaPutThread``) inline: reserve a run on the queue, write a
+    COPY_LINEAR unit (and an ATOMIC unit adding 1 at ``signal``), wait for the in-order commit, then
+    publish wptr, the doorbell and committedWptr. A call into mori's bitcode instead makes GEMM2
+    spill ~60 SGPRs around its call sites. One active lane only."""
+    run = SDMA_UNIT * (2 if signal is not None else 1)
+    queue_buf = _load_plain_i64(handle)
+    rptr = _load_plain_i64(handle + fx.Int64(8))
+    wptr = _load_plain_i64(handle + fx.Int64(16))
+    doorbell = _load_plain_i64(handle + fx.Int64(24))
+    reserve = _load_plain_i64(handle + fx.Int64(32))
+    committed = _load_plain_i64(handle + fx.Int64(40))
+    read_index = _load_plain_i64(handle + fx.Int64(48))
+    base = fx.Int64(comm_ops.atomic_add_agent(reserve, fx.Int64(run)))
+    end = base + fx.Int64(run)
+
+    @flyc.jit
+    def wait_for_room():
+        # The ring is never filled completely: wptr == rptr reads as empty to the engine.
+        if end - read_index >= fx.Int64(SDMA_QUEUE_BYTES):
+            seen = load_i64(rptr, scope=SYS)
+            while end - seen >= fx.Int64(SDMA_QUEUE_BYTES):
+                seen = load_i64(rptr, scope=SYS)
+            _store_relaxed_i64(handle + fx.Int64(48), seen, AGENT)
+
+    wait_for_room()
+    ring_mask = fx.Int64(SDMA_QUEUE_BYTES // 4 - 1)
+    at = queue_buf + ((base >> fx.Int64(2)) & ring_mask) * fx.Int64(4)
+    src, dst = fx.Int64(src), fx.Int64(dst)
+    copy = [fx.Int32(1), fx.Int32(fx.Int64(nbytes) - fx.Int64(1)), fx.Int32(0), fx.Int32(src),
+            fx.Int32(src >> fx.Int64(32)), fx.Int32(dst), fx.Int32(dst >> fx.Int64(32)), fx.Int32(0)]
+    for i in range_constexpr(8):
+        _store_plain_i32(at + fx.Int64(4 * i), copy[i])
+    if signal is not None:
+        at = queue_buf + (((base + fx.Int64(SDMA_UNIT)) >> fx.Int64(2)) & ring_mask) * fx.Int64(4)
+        signal = fx.Int64(signal)
+        atomic = [fx.Int32(0x5E00000A), fx.Int32(signal), fx.Int32(signal >> fx.Int64(32)), fx.Int32(1),
+                  fx.Int32(0), fx.Int32(0), fx.Int32(0), fx.Int32(0)]
+        for i in range_constexpr(8):
+            _store_plain_i32(at + fx.Int64(4 * i), atomic[i])
+
+    @flyc.jit
+    def commit():
+        cur = load_i64(committed, scope=AGENT)
+        while cur != base:
+            rocdl.s_sleep(1)
+            cur = load_i64(committed, scope=AGENT)
+        rocdl.s_waitcnt(vmcnt=0, lgkmcnt=0, expcnt=0)
+        _store_relaxed_i64(wptr, end, AGENT)
+        _store_relaxed_i64(doorbell, end, SYS)
+        _store_relaxed_i64(committed, end, AGENT)
+
+    commit()
 
 
 def _uniform_i64(x):
@@ -582,8 +699,6 @@ def compile_stage2_sdma(*, model_dim: int, inter_dim: int, experts: int, topk: i
     than its share of slots (0.16-0.73 ms at 2048-8192 tokens/rank, EP4 on MI308X). Supports the
     schedules gfx942 configs use: plain, spatial partition, persistent (not skewed); no fixed-slot
     dispatch, no runtime pair skip, f32 CShuffle."""
-    import mori.cco.device.flydsl as cco
-
     arch = str(get_rocm_arch() or "")
     if not arch.startswith("gfx942"):
         raise RuntimeError(f"the gfx942 SDMA Stage2 needs gfx942, got {arch or 'unknown'}")
@@ -682,15 +797,14 @@ def compile_stage2_sdma(*, model_dim: int, inter_dim: int, experts: int, topk: i
         def ship_final():
             """A signal-only put, then flags[me] = the call number, to every peer. Runs once every
             data put of the call is queued; a queue completes in order, so the signal follows them."""
-            sdma = cco.DevComm(_ctx(arg_ctx, CTX_DEV_COMM)).sdma()
             ctl = _ctx(arg_ctx, CTX_CTL)
             phase = load_i64(fx.Int64(ctl) + fx.Int64(CTL_COUNTER * 8), scope=SYS) + fx.Int64(1)
             for peer in range_constexpr(npes):
                 if const_expr(peer != rank):
                     ctl_peer = _peer_addr(_ctx(arg_ctx, CTX_CTL_P2P), fx.Int32(peer))
-                    sdma.put_ptr(fx.Int32(peer), ctl_peer + fx.Int64((CTL_SIG + rank) * 8),
-                                 fx.Int64(ctl) + fx.Int64((CTL_SIG + peer) * 8), fx.Int64(4),
-                                 fx.Int32(0), coop=cco.CoopScope.THREAD, remote_signal=True)
+                    sdma_put(_ctx(arg_ctx, CTX_QH + peer), fx.Int64(ctl) + fx.Int64((CTL_SIG + peer) * 8),
+                             ctl_peer + fx.Int64((CTL_SIG + rank) * 8), fx.Int64(4),
+                             signal=_ctx(arg_ctx, CTX_SIGT + peer))
                     comm_ops.store_i64_global_system(
                         ctl_peer + fx.Int64((CTL_FLAGS + rank) * 8), phase
                     )
@@ -703,7 +817,6 @@ def compile_stage2_sdma(*, model_dim: int, inter_dim: int, experts: int, topk: i
                 if ci >= fx.Int32(0):
                     fx.ptr_store(fx.Int32(-1), ship_ptr)
                     t0, t1 = chunk_tile_range(ci)
-                    sdma = cco.DevComm(_ctx(arg_ctx, CTX_DEV_COMM)).sdma()
                     tile_base_buf = ptr_buf_tensor(_ctx(arg_ctx, CTX_TILE_BASE), fx.Int32)
                     cursor_buf = ptr_buf_tensor(_ctx(arg_ctx, CTX_CURSOR), fx.Int32)
                     sr_mine = _ctx(arg_ctx, CTX_SR)
@@ -716,11 +829,10 @@ def compile_stage2_sdma(*, model_dim: int, inter_dim: int, experts: int, topk: i
                             hi = tile_base_buf[t1 * fx.Int32(npes) + fx.Int32(peer)]
                             sr_peer = _peer_addr(_ctx(arg_ctx, CTX_SR_P2P), fx.Int32(peer))
                             if hi > lo:
-                                sdma.put_ptr(
-                                    fx.Int32(peer), sr_peer + (fx.Int64(land0) + fx.Int64(lo)) * rb,
-                                    sr_mine + (fx.Int64(run0) + fx.Int64(lo)) * rb,
-                                    fx.Int64(hi - lo) * rb, fx.Int32(0), coop=cco.CoopScope.THREAD,
-                                )
+                                sdma_put(_ctx(arg_ctx, CTX_QH + peer),
+                                         sr_mine + (fx.Int64(run0) + fx.Int64(lo)) * rb,
+                                         sr_peer + (fx.Int64(land0) + fx.Int64(lo)) * rb,
+                                         fx.Int64(hi - lo) * rb)
                     shipped = fx.Int32(comm_ops.atomic_add_agent(
                         _ctx(arg_ctx, CTX_CDONE) + fx.Int64(ship_word * 4), fx.Int32(1)
                     ))
@@ -1093,6 +1205,7 @@ class MegaMoESdmaStage2:
                 else "cco connected no SDMA queue (mori built with BUILD_CCO_SDMA=OFF, "
                 "MORI_ENABLE_SDMA unset, or no peer reports SDMA)"
             )
+        self.sdma_targets = resolve_sdma_targets(self.dev_comm, self.rank, self.npes)
 
     def _release(self):
         if self.comm is not None:
@@ -1136,7 +1249,8 @@ class MegaMoESdmaStage2:
             [self.out_row.data_ptr(), self.sr.data_ptr(), self.cdone.data_ptr(), self.inv_p2p.data_ptr(),
              self.cursor.data_ptr(), self.tile_base.data_ptr(), self.idx_send.data_ptr(),
              self.sr_p2p.data_ptr(), self.ctl.data_ptr(), self.ctl_p2p.data_ptr(), int(self.dev_comm.ptr)]
-            + [0] * (CTX_SLOTS - 11),
+            + [h for h, _ in self.sdma_targets] + [0] * (CTX_SIGT - CTX_QH - self.npes)
+            + [s for _, s in self.sdma_targets] + [0] * (CTX_SLOTS - CTX_SIGT - self.npes),
             dtype=torch.int64, device=dev,
         )
         self.plan_blocks = n_cu
