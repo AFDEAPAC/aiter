@@ -97,6 +97,12 @@ CTL_COUNTER = 32
 CTL_SIG = 48
 CTL_WORDS = 64
 
+#: i64 slots of the per-instance context table GEMM2 reads its SDMA pointers from (one kernel
+#: argument instead of eleven: arguments live across the K loop cost SGPRs).
+CTX_OUT_ROW, CTX_SR, CTX_CDONE, CTX_INV_P2P, CTX_CURSOR, CTX_TILE_BASE = 0, 1, 2, 3, 4, 5
+CTX_IDX, CTX_SR_P2P, CTX_CTL, CTX_CTL_P2P, CTX_DEV_COMM = 6, 7, 8, 9, 10
+CTX_SLOTS = 16
+
 
 def _align(n):
     return (n + _ALIGN - 1) // _ALIGN * _ALIGN
@@ -202,6 +208,11 @@ def spin_until_ge_i32_agent(addr, val):
             rocdl.s_sleep(1)
             cur = fx.Int32(comm_ops.load_i32_global_agent(addr))
     return cur
+
+
+def _ctx(ctx, slot):
+    """Slot ``slot`` of the context table at ``ctx``, as a wave-uniform i64."""
+    return _uniform_i64(global_typed_ptr(ctx, T.i64, align=8)[slot])
 
 
 def _peer_addr(table, peer):
@@ -474,7 +485,7 @@ def build_plan(
 # fmt: off
 def send_epilog(lds_acc_base, accm, n_block_idx, wave, lane, *, BM, BN, npes, topk, log2_max_tok,
     mask_max_tok, recv_cap, comb_inp_nbytes, sr_nbytes, row_bytes, lds_packed_off, lds_weight_off,
-    lds_peer_off, lds_orow_off, sr_base, inv_p2p, scatter_vec):
+    lds_peer_off, lds_orow_off, ctx, scatter_vec):
 # fmt: on
     """``p2p_scatter_epilog`` (bf16, f32 CShuffle) with the row going to ``S[out_row]``.
 
@@ -498,7 +509,7 @@ def send_epilog(lds_acc_base, accm, n_block_idx, wave, lane, *, BM, BN, npes, to
                 idx = (row_base + v) * BN + col
                 lds_base_fptr[idx] = fx.Float32(vec[v])
     fx.barrier()
-    s_buf = ptr_buf_tensor(sr_base, fx.BFloat16, unit_elems=scatter_vec, num_records_bytes=sr_nbytes)
+    s_buf = ptr_buf_tensor(_ctx(ctx, CTX_SR), fx.BFloat16, unit_elems=scatter_vec, num_records_bytes=sr_nbytes)
     for row_iter in range_constexpr(BM // 4):
         row = wave + fx.Int32(row_iter * 4)
         row_byte_off = row * fx.Int32(4)
@@ -540,27 +551,30 @@ def send_epilog(lds_acc_base, accm, n_block_idx, wave, lane, *, BM, BN, npes, to
         )
         pk = weighted_v8.to(fx.BFloat16)
         col_off = n_block_idx * fx.Int32(BN * 2) + col * fx.Int32(2)
-        to_s = valid & active & (orow >= fx.Int32(0))
-        to_p2p = valid & active & (orow == fx.Int32(OUT_ROW_P2P))
-        s_off = to_s.select(orow * fx.Int32(row_bytes) + col_off, fx.Int32(sr_nbytes))
-        buf_copy_store(s_buf, s_off // fx.Int32(scatter_vec * 2), pk, fx.BFloat16,
-                       unit_elems=scatter_vec, cache_modifier=SEND_CM)
-        p_off = to_p2p.select(slot * fx.Int32(row_bytes) + col_off, fx.Int32(comb_inp_nbytes))
-        p_buf = ptr_buf_tensor(peer_base, fx.BFloat16, unit_elems=scatter_vec,
-                               num_records_bytes=comb_inp_nbytes)
-        buf_copy_store(p_buf, p_off // fx.Int32(scatter_vec * 2), pk, fx.BFloat16,
-                       unit_elems=scatter_vec, cache_modifier=SEND_CM)
-        mark = to_p2p & (n_block_idx == fx.Int32(0)) & (lane == fx.Int32(0))
+        # The row's destination is wave-uniform (one row per wave), so each store is issued only
+        # on its own branch; inactive lanes store out of bounds.
+        row_s = valid & (orow >= fx.Int32(0))
+        row_p2p = valid & (orow == fx.Int32(OUT_ROW_P2P))
 
         @flyc.jit
-        def mark_direct_row():
-            if mark:
-                comm_ops.store_i32_global_system_monotonic(
-                    _peer_addr(inv_p2p, dest_pe_safe) + fx.Int64(slot) * fx.Int64(4),
-                    fx.Int32(INV_P2P),
-                )
+        def store_row():
+            if row_s:
+                s_off = active.select(orow * fx.Int32(row_bytes) + col_off, fx.Int32(sr_nbytes))
+                buf_copy_store(s_buf, s_off // fx.Int32(scatter_vec * 2), pk, fx.BFloat16,
+                               unit_elems=scatter_vec, cache_modifier=SEND_CM)
+            if row_p2p:
+                p_off = active.select(slot * fx.Int32(row_bytes) + col_off, fx.Int32(comb_inp_nbytes))
+                p_buf = ptr_buf_tensor(peer_base, fx.BFloat16, unit_elems=scatter_vec,
+                                       num_records_bytes=comb_inp_nbytes)
+                buf_copy_store(p_buf, p_off // fx.Int32(scatter_vec * 2), pk, fx.BFloat16,
+                               unit_elems=scatter_vec, cache_modifier=SEND_CM)
+                if (n_block_idx == fx.Int32(0)) & (lane == fx.Int32(0)):
+                    comm_ops.store_i32_global_system_monotonic(
+                        _peer_addr(_ctx(ctx, CTX_INV_P2P), dest_pe_safe) + fx.Int64(slot) * fx.Int64(4),
+                        fx.Int32(INV_P2P),
+                    )
 
-        mark_direct_row()
+        store_row()
 
 
 # fmt: off
@@ -610,20 +624,21 @@ def compile_stage2_sdma(*, model_dim: int, inter_dim: int, experts: int, topk: i
     lds_weight_off = lds_packed_off + BM * 4
     lds_peer_off = lds_weight_off + BM * 4
     lds_orow_off = lds_peer_off + npes * 8
-    lds_bytes = lds_orow_off + BM * 4
+    lds_prev_off = lds_orow_off + BM * 4  # chunk of the unit whose count is still pending, or -1
+    lds_bytes = lds_prev_off + 16
     if lds_bytes > 64 * 1024:
         raise ValueError(f"Stage2 LDS use {lds_bytes} exceeds 64 KiB")
     _expert_offset = rank * experts
     MB_PER_CHUNK_ROWS = SBM * chunk_tiles
     MB_PER_TILE = SBM // BM
-
     @fx.struct
     class SharedStorage:
         buf: fx.Array[Int8, lds_bytes, 16]
 
     A2_FP8 = a2_fp8_enabled() and is_f8
     kernel_name = (
-        f"megamoe_stage2_sdma942_t{BM}x{BN}x{BK}_sbm{SBM}_{a_dtype}_nt{int(use_nt)}"
+        f"megamoe_stage2_sdma942"
+        f"_t{BM}x{BN}x{BK}_sbm{SBM}_{a_dtype}_nt{int(use_nt)}"
         f"_p{int(persist)}cu{cu_num}s{int(persist_strided)}_pad{int(has_pad)}"
         f"_bh{int(g2_bhoist)}b2{int(g2_b2stage)}apf{int(g2_ascale_pf)}"
         f"da{int(g2_deep_a_pipeline)}sp{g2_group_num}x{g2_m01}_sv{scatter_vec}"
@@ -636,10 +651,7 @@ def compile_stage2_sdma(*, model_dim: int, inter_dim: int, experts: int, topk: i
         arg_eids: fx.Int64, arg_cumsum: fx.Int64, arg_stids: fx.Int64,
         arg_sweights: fx.Int64, arg_trb: fx.Int64, arg_p2p_comb_inp: fx.Int64,
         i32_max_m_blocks: fx.Int32, i32_inter: fx.Int32, i32_hidden: fx.Int32, i32_kpad: fx.Int32,
-        i32_npad: fx.Int32, arg_w2_sref: fx.Int64, arg_out_row: fx.Int64, arg_sr: fx.Int64,
-        arg_cdone: fx.Int64, arg_inv_p2p: fx.Int64, arg_cursor: fx.Int64, arg_tile_base: fx.Int64,
-        arg_idx: fx.Int64, arg_sr_p2p: fx.Int64, arg_ctl: fx.Int64, arg_ctl_p2p: fx.Int64,
-        arg_dev_comm: fx.Int64):
+        i32_npad: fx.Int32, arg_w2_sref: fx.Int64, arg_ctx: fx.Int64):
     # fmt: on
         tx_i32 = fx.thread_idx.x
         lane = tx_i32 % fx.Int32(64)
@@ -656,18 +668,21 @@ def compile_stage2_sdma(*, model_dim: int, inter_dim: int, experts: int, topk: i
             is_lane0 = lane == fx.Int32(0)
             queue = fx.Int32(0)
             if (peer < fx.Int32(npes)) & (peer != fx.Int32(rank)):
+                arg_dev_comm = _ctx(arg_ctx, CTX_DEV_COMM)
+                arg_ctl = _ctx(arg_ctx, CTX_CTL)
+                arg_cdone = _ctx(arg_ctx, CTX_CDONE)
                 sdma = cco.DevComm(arg_dev_comm).sdma()
                 phase = load_i64(fx.Int64(arg_ctl) + fx.Int64(CTL_COUNTER * 8), scope=SYS) + fx.Int64(1)
-                tile_base_buf = ptr_buf_tensor(arg_tile_base, fx.Int32)
-                idx_buf = ptr_buf_tensor(arg_idx, fx.Int32)
-                cursor_buf = ptr_buf_tensor(arg_cursor, fx.Int32)
+                tile_base_buf = ptr_buf_tensor(_ctx(arg_ctx, CTX_TILE_BASE), fx.Int32)
+                idx_buf = ptr_buf_tensor(_ctx(arg_ctx, CTX_IDX), fx.Int32)
+                cursor_buf = ptr_buf_tensor(_ctx(arg_ctx, CTX_CURSOR), fx.Int32)
                 cnt = cursor_buf[peer]
                 run0 = fx.Int32(rocdl.readfirstlane(T.i32, cursor_buf[fx.Int32(npes) + peer]))
                 land_run0 = fx.Int32(rocdl.readfirstlane(T.i32, cursor_buf[fx.Int32(2 * npes) + peer]))
-                inv_peer = _peer_addr(arg_inv_p2p, peer)
-                sr_peer = _peer_addr(arg_sr_p2p, peer)
-                ctl_peer = _peer_addr(arg_ctl_p2p, peer)
-                sr_mine = _uniform_i64(arg_sr)
+                inv_peer = _peer_addr(_ctx(arg_ctx, CTX_INV_P2P), peer)
+                sr_peer = _peer_addr(_ctx(arg_ctx, CTX_SR_P2P), peer)
+                ctl_peer = _peer_addr(_ctx(arg_ctx, CTX_CTL_P2P), peer)
+                sr_mine = _ctx(arg_ctx, CTX_SR)
                 land0 = fx.Int32(send_rows) + land_run0
                 for base in range(fx.Int32(0), cnt, fx.Int32(64 * PUSH_U)):
                     ok, js, slots = [], [], []
@@ -739,15 +754,27 @@ def compile_stage2_sdma(*, model_dim: int, inter_dim: int, experts: int, topk: i
             trb_buf = ptr_buf_tensor(arg_trb, fx.Int32)
             stids_buf = ptr_buf_tensor(arg_stids, fx.Int32)
             sweights_buf = ptr_buf_tensor(arg_sweights, fx.Float32)
-            orow_buf = ptr_buf_tensor(arg_out_row, fx.Int32)
             p2p_table = ptr_buf_tensor(arg_p2p_comb_inp, fx.Int64)
-            sr_base = _uniform_i64(arg_sr)
             if tx_i32 < fx.Int32(npes):
                 peer_base = p2p_table[tx_i32]
                 fx.ptr_store(
                     peer_base,
                     lds_typed_ptr(fx.Int32(lds_peer_off) + tx_i32 * fx.Int32(8), T.i64, align=8),
                 )
+            prev_ptr = lds_typed_ptr(fx.Int32(lds_prev_off), T.i32, align=4)
+            if tx_i32 == fx.Int32(0):
+                fx.ptr_store(fx.Int32(-1), prev_ptr)
+
+            def publish_prev():
+                """Count the previous unit toward its chunk. Its stores are written through and
+                have retired by now: the caller waited for vmcnt 0 after this unit's K loop."""
+                if tx_i32 == fx.Int32(0):
+                    prev = fx.Int32(fx.ptr_load(prev_ptr))
+                    if prev >= fx.Int32(0):
+                        comm_ops.atomic_add_agent(
+                            _ctx(arg_ctx, CTX_CDONE) + fx.Int64(prev) * fx.Int64(CDONE_STRIDE * 4),
+                            fx.Int32(1),
+                        )
 
             def issue_all_a_loads(m_row0):
                 for slot in range_constexpr(kStages):
@@ -763,7 +790,7 @@ def compile_stage2_sdma(*, model_dim: int, inter_dim: int, experts: int, topk: i
                     sorted_pos = srcmap_row_base + tx_i32
                     packed = stids_buf[sorted_pos]
                     weight = sweights_buf[sorted_pos]
-                    orow = orow_buf[m_row + tx_i32]
+                    orow = global_typed_ptr(_ctx(arg_ctx, CTX_OUT_ROW), T.i32)[m_row + tx_i32]
                     fx.ptr_store(packed, lds_typed_ptr(fx.Int32(lds_packed_off) + tx_i32 * fx.Int32(4), T.i32, align=4))
                     fx.ptr_store(weight, lds_typed_ptr(fx.Int32(lds_weight_off) + tx_i32 * fx.Int32(4), T.f32, align=4))
                     fx.ptr_store(orow, lds_typed_ptr(fx.Int32(lds_orow_off) + tx_i32 * fx.Int32(4), T.i32, align=4))
@@ -774,21 +801,19 @@ def compile_stage2_sdma(*, model_dim: int, inter_dim: int, experts: int, topk: i
                     a_dtype=a_dtype, has_pad=has_pad, SBM=SBM, g2_bhoist=g2_bhoist, g2_b2stage=g2_b2stage,
                     g2_ascale_pf=g2_ascale_pf, g2_deep_a_pipeline=g2_deep_a_pipeline,
                     expert_offset=_expert_offset, w2_sref=arg_w2_sref if A2_FP8 else None)
+                # The previous unit's stores drained during this unit's K loop: count it now
+                # instead of stalling on them right after its epilogue.
+                rocdl.s_waitcnt(vmcnt=0)
+                fx.barrier()
+                publish_prev()
                 send_epilog(lds_base_i32, accm_vecs, n_block_idx, wave, lane, BM=BM, BN=BN, npes=npes,
                     topk=topk, log2_max_tok=log2_max_tok, mask_max_tok=mask_max_tok, recv_cap=recv_cap,
                     comb_inp_nbytes=comb_inp_nbytes, sr_nbytes=sr_nbytes, row_bytes=row_bytes,
                     lds_packed_off=lds_packed_off, lds_weight_off=lds_weight_off, lds_peer_off=lds_peer_off,
-                    lds_orow_off=lds_orow_off, sr_base=sr_base, inv_p2p=arg_inv_p2p, scatter_vec=scatter_vec)
+                    lds_orow_off=lds_orow_off, ctx=arg_ctx, scatter_vec=scatter_vec)
                 # fmt: on
-                # Every wave's stores have retired (written through): count the unit once.
-                rocdl.s_waitcnt(vmcnt=0)
-                fx.barrier()
                 if tx_i32 == fx.Int32(0):
-                    chunk = (m_block_idx * fx.Int32(BM)) // fx.Int32(MB_PER_CHUNK_ROWS)
-                    comm_ops.atomic_add_agent(
-                        fx.Int64(arg_cdone) + fx.Int64(chunk) * fx.Int64(CDONE_STRIDE * 4),
-                        fx.Int32(1),
-                    )
+                    fx.ptr_store((m_block_idx * fx.Int32(BM)) // fx.Int32(MB_PER_CHUNK_ROWS), prev_ptr)
 
             def run_any_unit(unit_bx, m_block_idx):
                 issue_all_a_loads(m_block_idx * fx.Int32(BM))
@@ -831,6 +856,9 @@ def compile_stage2_sdma(*, model_dim: int, inter_dim: int, experts: int, topk: i
                     fx.barrier()
                     if fx.Int32(m_block) < total_m_blocks:
                         run_any_unit(unit_bx, m_block)
+            rocdl.s_waitcnt(vmcnt=0)
+            fx.barrier()
+            publish_prev()
 
         if fx.block_idx.x == fx.Int32(0):
             comm_role()
@@ -843,18 +871,15 @@ def compile_stage2_sdma(*, model_dim: int, inter_dim: int, experts: int, topk: i
         arg_eids: fx.Int64, arg_cumsum: fx.Int64, arg_stids: fx.Int64,
         arg_sweights: fx.Int64, arg_trb: fx.Int64, arg_p2p_comb_inp: fx.Int64,
         i32_max_m_blocks: fx.Int32, i32_grid_blocks: fx.Int32, i32_inter: fx.Int32, i32_hidden: fx.Int32,
-        i32_kpad: fx.Int32, i32_npad: fx.Int32, arg_w2_sref: fx.Int64, arg_out_row: fx.Int64,
-        arg_sr: fx.Int64, arg_cdone: fx.Int64, arg_inv_p2p: fx.Int64, arg_cursor: fx.Int64,
-        arg_tile_base: fx.Int64, arg_idx: fx.Int64, arg_sr_p2p: fx.Int64, arg_ctl: fx.Int64,
-        arg_ctl_p2p: fx.Int64, arg_dev_comm: fx.Int64, stream: fx.Stream):
+        i32_kpad: fx.Int32, i32_npad: fx.Int32, arg_w2_sref: fx.Int64, arg_ctx: fx.Int64,
+        stream: fx.Stream):
     # fmt: on
         num_n_blocks = fx.Int32(i32_hidden) // fx.Int32(BN)
         grid_x = i32_grid_blocks * num_n_blocks + fx.Int32(1)
         kernel_sdma(
             arg_aq, arg_ascale, arg_bq, arg_bscale, arg_eids, arg_cumsum, arg_stids, arg_sweights,
             arg_trb, arg_p2p_comb_inp, i32_max_m_blocks, i32_inter, i32_hidden, i32_kpad, i32_npad,
-            arg_w2_sref, arg_out_row, arg_sr, arg_cdone, arg_inv_p2p, arg_cursor, arg_tile_base,
-            arg_idx, arg_sr_p2p, arg_ctl, arg_ctl_p2p, arg_dev_comm,
+            arg_w2_sref, arg_ctx,
         ).launch(grid=(grid_x, 1, 1), block=(256, 1, 1), stream=stream)
 
     return launch
@@ -1129,6 +1154,13 @@ class MegaMoESdmaStage2:
         self.overflow = torch.zeros(1, **i32)
         self.idx_send = torch.zeros(self.send_rows, **i32)
         self.out = torch.empty(self.max_tok, self.hidden, dtype=torch.bfloat16, device=dev)
+        self.ctx = torch.tensor(
+            [self.out_row.data_ptr(), self.sr.data_ptr(), self.cdone.data_ptr(), self.inv_p2p.data_ptr(),
+             self.cursor.data_ptr(), self.tile_base.data_ptr(), self.idx_send.data_ptr(),
+             self.sr_p2p.data_ptr(), self.ctl.data_ptr(), self.ctl_p2p.data_ptr(), int(self.dev_comm.ptr)]
+            + [0] * (CTX_SLOTS - 11),
+            dtype=torch.int64, device=dev,
+        )
         self.plan_blocks = n_cu
         self.comb_blocks = 2 * n_cu
         self._plans = {}
@@ -1213,6 +1245,10 @@ class MegaMoESdmaStage2:
         # fmt: on
             if g2_bf16_lds or p2p_quant_type != "none" or fixed_slot_dispatch or skew_cu or runtime_pair_skip:
                 raise ValueError("the gfx942 SDMA Stage2 supports only the plain bf16 fused Stage2")
+            # A chunk is shipped once all its units are counted, so units must finish in M order:
+            # workgroups are dispatched in block order, and a strided persistent walk would leave
+            # most chunks incomplete until the end of the kernel.
+            persist_strided = False
             launch_cu_num = min(cu_num, persist_cu) if persist and persist_cu > 0 else cu_num
             kw = dict(
                 model_dim=model_dim, inter_dim=inter_dim, experts=experts, topk=topk, rank=rank,
@@ -1235,12 +1271,7 @@ class MegaMoESdmaStage2:
                 launch, arg_aq, arg_ascale, arg_bq, arg_bscale, arg_eids, arg_cumsum, arg_stids,
                 arg_sweights, arg_trb, arg_p2p, fx.Int32(max_m_blocks), fx.Int32(grid_blocks),
                 fx.Int32(i32_inter), fx.Int32(i32_hidden), fx.Int32(0), fx.Int32(0),
-                fx.Int64(w2_sref_ptr), fx.Int64(self.out_row.data_ptr()), fx.Int64(self.sr.data_ptr()),
-                fx.Int64(self.cdone.data_ptr()), fx.Int64(self.inv_p2p.data_ptr()),
-                fx.Int64(self.cursor.data_ptr()), fx.Int64(self.tile_base.data_ptr()),
-                fx.Int64(self.idx_send.data_ptr()), fx.Int64(self.sr_p2p.data_ptr()),
-                fx.Int64(self.ctl.data_ptr()), fx.Int64(self.ctl_p2p.data_ptr()),
-                fx.Int64(self.dev_comm.ptr), stream,
+                fx.Int64(w2_sref_ptr), fx.Int64(self.ctx.data_ptr()), stream,
             )
             return _preload_compiled(*args) if preload else _run_compiled(*args)
 
