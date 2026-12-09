@@ -65,6 +65,13 @@
         "torch_exclude": "True",
         "blob_gen_cmd": "''"
     },
+    "module_sparse_attn_v4_gfx942": {
+        "srcs": [
+            "f'{AITER_CSRC_DIR}/kernels/sparse_attn_v4_gfx942_kernels.cu'"
+        ],
+        "flags_extra_hip": ["'-Wno-hip-deprecated-builtins'"],
+        "torch_exclude": "True"
+    },
     "module_attention": {
         "srcs": [
             "f'{AITER_CSRC_DIR}/py_itfs_ck/attention_kernels.cu'",
