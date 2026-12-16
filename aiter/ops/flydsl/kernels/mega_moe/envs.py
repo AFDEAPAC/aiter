@@ -54,9 +54,12 @@ environment_variables: dict[str, tuple[Callable[[str], Any], str]] = {
     # gfx942 SBM16 + Stage2 BM16 for buckets <= 128 tokens/rank (needs per-token A).
     "AITER_MEGA_GFX942_SBM16": (_flag, "1"),
     # gfx942 Stage2 K loop, bit-exact (read per Stage2 compile): A / B load offsets
-    # in 16-byte units from terms of known alignment (no signed floor division per
-    # load), and no copy into the B / scale prefetch fragments on the last tile.
+    # in 16-byte units from terms of known alignment (no signed floor division per load).
     "AITER_MEGA_GFX942_S2_KLOOP_ADDR": (_flag, "0"),
+    # gfx942 Stage2 K loop, bit-exact (read per Stage2 compile): no copy into the B /
+    # scale prefetch fragments on the last tile. Slower on MI308X: the B prefetch wait
+    # then lands at the start of the MFMA section instead of after it.
+    "AITER_MEGA_GFX942_S2_DROP_LASTCOPY": (_flag, "0"),
     # gfx942 Stage2 FP8 GEMM2 (read per Stage2 compile): each 128-K step's row scale
     # is applied with one FMA per accumulator element instead of a multiply and an add.
     "AITER_MEGA_GFX942_S2_SCALE_FMA": (_flag, "0"),

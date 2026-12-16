@@ -293,6 +293,7 @@ def gemm2_compute_v2(
     w2_sref=None,
     s2_kloop_addr=False,
     s2_scale_fma=False,
+    s2_drop_lastcopy=False,
 ):
     """Run GEMM2, optionally using an explicitly selected expert row/tile."""
     assert aStages == (4 if g2_deep_a_pipeline else kStages + 1)
@@ -795,7 +796,7 @@ def gemm2_compute_v2(
         def prefetch_next_b(kt_rt):
             # Prefetch NEXT tile's B; if none, copy current through (rotate_b_carry state, unused after loop).
             nxt_b = kt_rt + fx.Int32(1)
-            if const_expr(s2_kloop_addr):
+            if const_expr(s2_drop_lastcopy):
                 # Nothing reads the prefetch fragments after the last tile, so they are left as they are.
                 if nxt_b < K_TILES_RT:
                     issue_b_load_into(nxt_bqf, nxt_bsf, nxt_b)
