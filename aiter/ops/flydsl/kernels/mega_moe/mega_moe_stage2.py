@@ -307,7 +307,8 @@ def compile_mega_moe_stage2(*, model_dim: int, inter_dim: int, experts: int, top
     g2_ascale_pf=None, g2_spart=None, g2_deep_a_pipeline: bool = False, persist_strided: bool = False,
     g2_bf16_lds: bool = False, p2p_quant_type: str = "none",
     fixed_slot_dispatch: bool = False, skew_cu: int = 0,
-    runtime_pair_skip: bool = False, scatter_vec: int = 8):
+    runtime_pair_skip: bool = False, scatter_vec: int = 8, s2_kloop_addr: bool | None = None,
+    s2_scale_fma: bool | None = None):
 # fmt: on
     """Compile fused GEMM2 and weighted cross-rank P2P scatter."""
     arch = str(get_rocm_arch() or "")
@@ -374,6 +375,12 @@ def compile_mega_moe_stage2(*, model_dim: int, inter_dim: int, experts: int, top
 
     dispatch_path = "fixedslot" if fixed_slot_dispatch else "compact"
     A2_FP8 = a2_fp8_enabled() and is_f8
+    if s2_kloop_addr is None:
+        s2_kloop_addr = envs.AITER_MEGA_GFX942_S2_KLOOP_ADDR
+    if s2_scale_fma is None:
+        s2_scale_fma = envs.AITER_MEGA_GFX942_S2_SCALE_FMA
+    S2_KLOOP_ADDR = bool(s2_kloop_addr) and arch.startswith("gfx942")
+    S2_SCALE_FMA = bool(s2_scale_fma) and A2_FP8
     SKIP_GEMM = envs.AITER_MEGA_S2_TRACE_SKIP_GEMM
     SKIP_SCATTER = envs.AITER_MEGA_S2_TRACE_SKIP_SCATTER
     kernel_name = (
@@ -387,6 +394,7 @@ def compile_mega_moe_stage2(*, model_dim: int, inter_dim: int, experts: int, top
         f"_rps{int(runtime_pair_skip)}_rtv3{int(runtime_pair_skip)}"
         f"_sv{scatter_vec}_tb2_rsm1"
         f"{'_a2f8' if A2_FP8 else ''}"
+        f"{'_ka1' if S2_KLOOP_ADDR else ''}{'_sf1' if S2_SCALE_FMA else ''}"
         f"{'_nogemm' if SKIP_GEMM else ''}{'_noscatter' if SKIP_SCATTER else ''}"
     )
 
@@ -521,7 +529,8 @@ def compile_mega_moe_stage2(*, model_dim: int, inter_dim: int, experts: int, top
                 i32_kpad, i32_npad, BM=BM, BN=BN, BK=BK, use_nt=use_nt, INTER_MAX=INTER_MAX, aStages=aStages,
                 a_dtype=a_dtype, has_pad=has_pad, SBM=SBM, g2_bhoist=g2_bhoist, g2_b2stage=g2_b2stage,
                 g2_ascale_pf=g2_ascale_pf, g2_deep_a_pipeline=g2_deep_a_pipeline,
-                expert_offset=_expert_offset, w2_sref=arg_w2_sref if A2_FP8 else None)
+                expert_offset=_expert_offset, w2_sref=arg_w2_sref if A2_FP8 else None,
+                s2_kloop_addr=S2_KLOOP_ADDR, s2_scale_fma=S2_SCALE_FMA)
             p2p_scatter_epilog(lds_base_i32, accm_vecs, n_block_idx, wave, lane, N_OUT=N_OUT,
                 BM=BM, BN=BN, npes=npes, topk=topk,
                 log2_max_tok=log2_max_tok, mask_max_tok=mask_max_tok, recv_cap=_recv_cap,
@@ -657,6 +666,8 @@ _G2_LAUNCH_CACHE = {}
 
 def _get_g2_launch(**compile_kw):
     """Get-or-compile a fused-stage2 launcher for a full compile-param set (cached)."""
+    compile_kw.setdefault("s2_kloop_addr", envs.AITER_MEGA_GFX942_S2_KLOOP_ADDR)
+    compile_kw.setdefault("s2_scale_fma", envs.AITER_MEGA_GFX942_S2_SCALE_FMA)
     key = tuple(sorted(compile_kw.items()))
     launch = _G2_LAUNCH_CACHE.get(key)
     if launch is None:

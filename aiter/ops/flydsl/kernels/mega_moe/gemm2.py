@@ -133,7 +133,7 @@ def mma_cluster_k16(atom, bqf, a_frags, c_frags, sa, sb_words, num_acc_n, k_halv
 
 
 def mma_cluster_fp8(atom, bqf, a_frags, c_frags, sa, sb_words, sref, num_acc_n, k_halves,
-                    single_rg, rg_off, scale_sub_blocks):
+                    single_rg, rg_off, scale_sub_blocks, scale_fma=False):
     """gfx942 FP8 form of the GEMM2 cluster: each 128-K step runs 4 FP8 MFMAs into a
     step accumulator that is scaled by its rows' shared exponent (one per 128 K, see
     SiluQuantEpilogue) before it is added; B carries 2^(s - s_ref)."""
@@ -157,7 +157,10 @@ def mma_cluster_fp8(atom, bqf, a_frags, c_frags, sa, sb_words, sref, num_acc_n, 
                 fp8_mma_k32(atom, tmp, a_frags[i][k].load(), b8s)
                 t = Vec(tmp.load())
                 c = Vec(c_frags[i][J].load())
-                c_frags[i][J].store(Vec.from_elements([c[ii] + t[ii] * rs[ii] for ii in range(4)], Float32))
+                if const_expr(scale_fma):
+                    c_frags[i][J].store(Vec.from_elements([fx.fma(t[ii], rs[ii], c[ii]) for ii in range(4)], Float32))
+                else:
+                    c_frags[i][J].store(Vec.from_elements([c[ii] + t[ii] * rs[ii] for ii in range(4)], Float32))
 
 
 def issue_a_load_lds_dt(
@@ -172,6 +175,7 @@ def issue_a_load_lds_dt(
     KH_TILE_A,
     K_BYTES,
     BM=32,
+    aligned_idx=False,
 ):
     """Load one A tile through a tile-local descriptor so allocations may span the 4 GiB buffer ABI."""
     lanes_per_row = KH_TILE_A // 16  # 8 (fp4) / 16 (fp8)
@@ -210,9 +214,17 @@ def issue_a_load_lds_dt(
             tile_row = lds_row + a_lane_row
             voffset = (lane_col ^ mask) + tile_row * K_BYTES
             off = fx.Int32(slot * (BM * KH_TILE_A)) + lds_row * KH_TILE_A
-            v = buf_copy_load(
-                src_rsrc, (voffset + kt * KH_TILE_A) // 16, fx.Int32, unit_elems=4
-            )
+            if const_expr(aligned_idx):
+                # lane_col and the swizzle mask are multiples of 16 and K_BYTES % 16 == 0,
+                # so this is (voffset + kt * KH_TILE_A) // 16 without the signed division.
+                idx = (
+                    fx.Int32(lane_col ^ mask).shrui(fx.Int32(4))
+                    + tile_row * fx.Int32(K_BYTES).shrui(fx.Int32(4))
+                    + kt * fx.Int32(KH_TILE_A // 16)
+                )
+            else:
+                idx = (voffset + kt * KH_TILE_A) // 16
+            v = buf_copy_load(src_rsrc, idx, fx.Int32, unit_elems=4)
             dst = lds_typed_ptr(
                 base_i32, T.i32, align=16, byte_offset=off + lane * fx.Int32(16)
             )
@@ -279,6 +291,8 @@ def gemm2_compute_v2(
     explicit_n_block=None,
     explicit_expert=None,
     w2_sref=None,
+    s2_kloop_addr=False,
+    s2_scale_fma=False,
 ):
     """Run GEMM2, optionally using an explicitly selected expert row/tile."""
     assert aStages == (4 if g2_deep_a_pipeline else kStages + 1)
@@ -391,6 +405,7 @@ def gemm2_compute_v2(
             KH_TILE_A,
             K_BYTES,
             BM=BM,
+            aligned_idx=s2_kloop_addr,
         )
 
     def issue_a_ds_read(slot):
@@ -491,6 +506,16 @@ def gemm2_compute_v2(
         )
         for j in range_constexpr(numAccN)
     ]
+    if const_expr(s2_kloop_addr):
+        # K % 32 == 0: a B row is K / 32 16-byte units, so these are bq_base_dw[j] / 4.
+        KQ = fx.Int32(K_rt).shrui(fx.Int32(5))
+        bq_base_q = [
+            rocdl.readfirstlane(
+                T.i32,
+                (e * N_OUT_rt + n_block_idx * BN + wave * (BN // 4) + j * 16) * KQ,
+            )
+            for j in range_constexpr(numAccN)
+        ]
 
     mni_base = n_block_idx * (BN // 16 // 2) + wave * (BN // 64 // 2)
     bscale_views = [
@@ -510,27 +535,36 @@ def gemm2_compute_v2(
         # Issue B-weight + B-scale vmem loads for K-tile kt_rt into the given (per-stage) fragments.
         for j in range_constexpr(numAccN):
             for half in range_constexpr(kHalves):
-                bq_off_dw = (
-                    bq_base_dw[j]
-                    + lane_div_16 * fx.Int32(64)
-                    + lane_mod_16 * fx.Int32(4)
-                    + kt_rt * fx.Int32(kHalves * 256)
-                    + fx.Int32(half * 256)
-                )
+                if const_expr(s2_kloop_addr):
+                    bq_off = (
+                        bq_base_q[j]
+                        + lane_div_16 * fx.Int32(16)
+                        + lane_mod_16
+                        + kt_rt * fx.Int32(kHalves * 64)
+                        + fx.Int32(half * 64)
+                    )
+                else:
+                    bq_off = (
+                        bq_base_dw[j]
+                        + lane_div_16 * fx.Int32(64)
+                        + lane_mod_16 * fx.Int32(4)
+                        + kt_rt * fx.Int32(kHalves * 256)
+                        + fx.Int32(half * 256)
+                    )
                 load_mask = None
                 if const_expr(has_pad):
                     col = n_block_idx * BN + wave * (BN // 4) + j * 16
                     load_mask = (col < N_real) & (
                         kt_rt * fx.Int32(kHalves) + fx.Int32(half) < halves_real
                     )
-                safe_bq_off_dw = (
-                    load_mask.select(bq_off_dw, fx.Int32(0))
+                safe_bq_off = (
+                    load_mask.select(bq_off, fx.Int32(0))
                     if load_mask is not None
-                    else bq_off_dw
+                    else bq_off
                 )
                 loaded_bq = buf_copy_load(
                     bq_buffer,
-                    safe_bq_off_dw // fx.Int32(4),
+                    safe_bq_off if s2_kloop_addr else safe_bq_off // fx.Int32(4),
                     fx.Int32,
                     unit_elems=4,
                     cache_modifier=2 if use_nt else 0,
@@ -588,7 +622,7 @@ def gemm2_compute_v2(
         if const_expr(a2_fp8):
             mma_cluster_fp8(
                 fp8_atom, bqf, a_frags, c_frags, sa, sb_words, sref, numAccN, kHalves,
-                is_bm16, rg_off, kScaleSubBlocks,
+                is_bm16, rg_off, kScaleSubBlocks, scale_fma=s2_scale_fma,
             )
             return
         if const_expr(k16):
@@ -761,19 +795,26 @@ def gemm2_compute_v2(
         def prefetch_next_b(kt_rt):
             # Prefetch NEXT tile's B; if none, copy current through (rotate_b_carry state, unused after loop).
             nxt_b = kt_rt + fx.Int32(1)
-            if nxt_b < K_TILES_RT:
-                issue_b_load_into(nxt_bqf, nxt_bsf, nxt_b)
-                if const_expr(g2_ascale_pf):
-                    issue_a_scale_load_into(nxt_saf, nxt_b)
+            if const_expr(s2_kloop_addr):
+                # Nothing reads the prefetch fragments after the last tile, so they are left as they are.
+                if nxt_b < K_TILES_RT:
+                    issue_b_load_into(nxt_bqf, nxt_bsf, nxt_b)
+                    if const_expr(g2_ascale_pf):
+                        issue_a_scale_load_into(nxt_saf, nxt_b)
             else:
-                for j in range_constexpr(numAccN):
-                    for half in range_constexpr(kHalves):
-                        nxt_bqf[j][half].store(cur_bqf[j][half].load())
-                for mw in range_constexpr(nPairs):
-                    nxt_bsf[mw].store(cur_bsf[mw].load())
-                if const_expr(g2_ascale_pf):
-                    for sub in range_constexpr(kScaleSubBlocks):
-                        nxt_saf[sub].store(cur_saf[sub].load())
+                if nxt_b < K_TILES_RT:
+                    issue_b_load_into(nxt_bqf, nxt_bsf, nxt_b)
+                    if const_expr(g2_ascale_pf):
+                        issue_a_scale_load_into(nxt_saf, nxt_b)
+                else:
+                    for j in range_constexpr(numAccN):
+                        for half in range_constexpr(kHalves):
+                            nxt_bqf[j][half].store(cur_bqf[j][half].load())
+                    for mw in range_constexpr(nPairs):
+                        nxt_bsf[mw].store(cur_bsf[mw].load())
+                    if const_expr(g2_ascale_pf):
+                        for sub in range_constexpr(kScaleSubBlocks):
+                            nxt_saf[sub].store(cur_saf[sub].load())
 
         for kt_iv, state in range(
             fx.Int32(0),
